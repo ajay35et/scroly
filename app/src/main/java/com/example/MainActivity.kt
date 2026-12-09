@@ -48,7 +48,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,15 +57,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.example.data.DailyScroll
 import com.example.receiver.ScrollResetReceiver
 import com.example.ui.components.BrainMascot
 import com.example.ui.components.MascotMood
+import com.example.ui.components.UpdateDialogHost
+import com.example.update.UpdateManager
 import com.example.ui.screens.BlocksScreen
 import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.MoodResultScreen
 import com.example.ui.screens.OnboardingScreen
-import com.example.ui.screens.PaywallScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.GlassStrokeSoft
 import com.example.ui.theme.GoldPrimary
@@ -100,6 +98,10 @@ class MainActivity : ComponentActivity() {
 
         // Request runtime notification permission on Android 13+
         requestNotificationPermission()
+
+        // Check GitHub Releases for app updates
+        UpdateManager.init(applicationContext)
+        UpdateManager.checkForUpdate()
 
         setContent {
             MyApplicationTheme {
@@ -192,15 +194,8 @@ private data class NavTabItem(
 fun MainTabbedContainer(
     repository: com.example.data.ScrollRepository
 ) {
-    val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) }
     var blocksInitialSubTab by remember { mutableIntStateOf(0) }
-    var showPaywall by remember { mutableStateOf(false) }
-    var moodResultState by remember { mutableStateOf<Boolean?>(null) } // true = Win, false = Lose
-
-    val todayScroll by repository.getTodayScrollFlow().collectAsState(initial = DailyScroll(""))
-    val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
-    val currentStreak by repository.preferencesManager.currentStreakFlow.collectAsState(initial = 0)
 
     val tabs = remember {
         listOf(
@@ -282,43 +277,20 @@ fun MainTabbedContainer(
                             onOpenBattle = {
                                 blocksInitialSubTab = 1
                                 selectedTab = 1
-                            },
-                            onOpenPaywall = { showPaywall = true },
-                            onOpenMoodResult = { isWin -> moodResultState = isWin }
+                            }
                         )
                         1 -> BlocksScreen(
                             repository = repository,
-                            initialSubTab = blocksInitialSubTab,
-                            onOpenPaywall = { showPaywall = true }
+                            initialSubTab = blocksInitialSubTab
                         )
                         else -> SettingsScreen(
-                            repository = repository,
-                            onOpenPaywall = { showPaywall = true }
+                            repository = repository
                         )
                     }
                 }
             }
         }
 
-        // Full-Screen Paywall Overlay (Screen 6)
-        if (showPaywall) {
-            PaywallScreen(onDismiss = { showPaywall = false })
-        }
-
-        // Full-Screen Win / Lose Mood Result Overlay (Screen 7)
-        moodResultState?.let { isWin ->
-            MoodResultScreen(
-                isWin = isWin,
-                todayCount = todayScroll.total,
-                dailyGoal = dailyGoal,
-                streak = currentStreak,
-                onDismiss = { moodResultState = null },
-                onLockNow = {
-                    scope.launch {
-                        repository.preferencesManager.setDailyProtectionEnabled(true)
-                    }
-                }
-            )
-        }
+        UpdateDialogHost()
     }
 }

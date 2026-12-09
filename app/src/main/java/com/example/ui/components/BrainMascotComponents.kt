@@ -90,12 +90,88 @@ fun mascotMoodForRatio(ratio: Float): MascotMood = when {
 }
 
 /**
- * Cute soft-3D cartoon brain mascot with thick dark-maroon outline (#5A1F2A),
- * big glossy black eyes with white sparkles, 5 emotional states + hypnotic pose,
- * optional tiny hands/body, optional golden crown, and gentle bounce animation.
+ * Combines daily goal ratio and estimated scrolling time (minutes) and returns the more tired mood.
+ */
+fun mascotMoodFor(ratio: Float, estimatedMinutes: Int): MascotMood {
+    val ratioMood = mascotMoodForRatio(ratio)
+    val timeMood = when {
+        estimatedMinutes >= 180 -> MascotMood.DESTROYED
+        estimatedMinutes >= 120 -> MascotMood.WORN_OUT
+        estimatedMinutes >= 60 -> MascotMood.TIRED
+        else -> MascotMood.HAPPY
+    }
+    return if (timeMood.ordinal > ratioMood.ordinal) timeMood else ratioMood
+}
+
+private fun moodToAnimatedLevel(mood: MascotMood): Int? = when (mood) {
+    MascotMood.HAPPY -> 1
+    MascotMood.OKAY -> 2
+    MascotMood.TIRED -> 3
+    MascotMood.WORN_OUT -> 4
+    MascotMood.DESTROYED -> 5
+    MascotMood.HYPNOTIZED -> null
+}
+
+/**
+ * Public brain mascot entry point.
+ * Renders the animated WebP brain for HAPPY..DESTROYED and keeps the drawn vector brain for HYPNOTIZED.
  */
 @Composable
 fun BrainMascot(
+    mood: MascotMood,
+    modifier: Modifier = Modifier,
+    size: Dp = 112.dp,
+    showCrown: Boolean = false,
+    showHands: Boolean = true,
+    animateBounce: Boolean = true
+) {
+    val animatedLevel = moodToAnimatedLevel(mood)
+    if (animatedLevel != null) {
+        if (showCrown) {
+            Box(
+                modifier = modifier.size(size),
+                contentAlignment = Alignment.Center
+            ) {
+                AnimatedBrain(
+                    level = animatedLevel,
+                    size = size * 0.90f,
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+                Canvas(
+                    modifier = Modifier
+                        .size(size * 0.36f)
+                        .align(Alignment.TopCenter)
+                ) {
+                    drawGoldenCrown(
+                        cx = this.size.width / 2f,
+                        topY = 2.dp.toPx(),
+                        crownWidth = this.size.width * 0.85f,
+                        crownHeight = this.size.height * 0.62f,
+                        strokeWidth = 2.dp.toPx()
+                    )
+                }
+            }
+        } else {
+            AnimatedBrain(
+                level = animatedLevel,
+                modifier = modifier,
+                size = size
+            )
+        }
+    } else {
+        VectorBrainMascot(
+            mood = mood,
+            modifier = modifier,
+            size = size,
+            showCrown = showCrown,
+            showHands = showHands,
+            animateBounce = animateBounce
+        )
+    }
+}
+
+@Composable
+private fun VectorBrainMascot(
     mood: MascotMood,
     modifier: Modifier = Modifier,
     size: Dp = 112.dp,

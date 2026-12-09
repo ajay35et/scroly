@@ -11,7 +11,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,12 +31,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Facebook
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,7 +57,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -106,15 +101,13 @@ import com.example.ui.theme.WarmCardSurface
 import com.example.ui.theme.WarmCream
 import com.example.ui.theme.WarmObsidianBg
 import com.example.ui.theme.WinGreen
-import com.example.ui.theme.WinGreenChipBg
 import com.example.ui.theme.YoutubeColor
 import kotlinx.coroutines.launch
 
 @Composable
 fun BlocksScreen(
     repository: ScrollRepository,
-    initialSubTab: Int = 0,
-    onOpenPaywall: () -> Unit = {}
+    initialSubTab: Int = 0
 ) {
     var selectedSubTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
 
@@ -185,7 +178,7 @@ fun BlocksScreen(
             modifier = Modifier.weight(1f)
         ) { tab ->
             when (tab) {
-                0 -> BlocksRulesContent(repository = repository, onOpenPaywall = onOpenPaywall)
+                0 -> BlocksRulesContent(repository = repository)
                 1 -> BattleLeaderboardContent(repository = repository)
                 else -> AnalyticsScreen(repository = repository, showTopHeader = false)
             }
@@ -195,8 +188,7 @@ fun BlocksScreen(
 
 @Composable
 private fun BlocksRulesContent(
-    repository: ScrollRepository,
-    onOpenPaywall: () -> Unit
+    repository: ScrollRepository
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -209,9 +201,6 @@ private fun BlocksRulesContent(
     var igLocked by remember { mutableStateOf(true) }
     var ytLocked by remember { mutableStateOf(true) }
     var fbLocked by remember { mutableStateOf(true) }
-    var selectedSchedule by remember { mutableStateOf("Bedtime 11pm") }
-
-    val timeLockPresets = listOf("15m cooldown", "1h focus", "Bedtime 11pm", "Strict all day")
 
     Column(
         modifier = Modifier
@@ -348,104 +337,6 @@ private fun BlocksRulesContent(
                             Toast.LENGTH_SHORT
                         ).show()
                     }
-                )
-            }
-
-            // Time-Lock Presets Card
-            ScrolySectionHeader(
-                title = "Time-lock schedule",
-                accentColor = AmberGlow
-            )
-
-            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    ScrolyIconBadge(
-                        icon = Icons.Rounded.Schedule,
-                        tint = GoldPrimary,
-                        size = 38.dp,
-                        iconSize = 20.dp
-                    )
-                    Column {
-                        Text(
-                            text = "Lock window",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = TextWarmWhite
-                        )
-                        Text(
-                            text = "Active preset: $selectedSchedule",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextWarmGrey
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    timeLockPresets.forEach { preset ->
-                        val isSelected = selectedSchedule == preset
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (isSelected) GoldPrimary else WarmCardSubtle)
-                                .border(
-                                    1.dp,
-                                    if (isSelected) GoldPrimary else GlassStrokeSoft,
-                                    CircleShape
-                                )
-                                .clickable {
-                                    selectedSchedule = preset
-                                    Toast.makeText(context, "Time-lock set to $preset", Toast.LENGTH_SHORT).show()
-                                }
-                                .padding(horizontal = 14.dp, vertical = 9.dp)
-                        ) {
-                            Text(
-                                text = preset,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (isSelected) OnGoldDark else TextWarmWhite,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                ScrolyPrimaryButton(
-                    text = "Lock reels now",
-                    icon = Icons.Rounded.Lock,
-                    onClick = {
-                        scope.launch {
-                            repository.preferencesManager.setDailyProtectionEnabled(true)
-                            igLocked = true
-                            ytLocked = true
-                            fbLocked = true
-                            Toast.makeText(context, "Shield locked ($selectedSchedule) 🔒", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("blocks_lock_now_button")
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = "🔒 Nothing leaves your phone. Strict mode available in Pro.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextWarmGrey,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenPaywall() },
-                    textAlign = TextAlign.Center
                 )
             }
 

@@ -47,6 +47,9 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import com.example.ScrollApplication
 import com.example.data.DailyScroll
+import com.example.ui.components.AnimatedBrain
+import com.example.ui.components.MascotMood
+import com.example.ui.components.mascotMoodFor
 import com.example.utils.MotivationalMessages
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -357,21 +360,15 @@ fun OverlayScreen(
     val isGoalBreached = todayTotal >= dailyGoal
     val ratio = if (dailyGoal > 0) todayTotal.toFloat() / dailyGoal.toFloat() else 0f
     val overCount = todayTotal - dailyGoal
-
-    // Dynamic emoji, color, and animation parameters as requested
-    val brainEmoji = when {
-        overCount >= 200 -> "💀" // different emoji beyond 200 overcross
-        overCount >= 100 -> "🤯" // different emoji beyond 100 overcross
-        overCount > 0 -> "🥱" // tired brain for the first 100 overcross
-        else -> "🧠" // standard brain
-    }
-
-    val brainColor = when {
-        overCount >= 200 -> Color(0xFFD32F2F) // Deep Red
-        overCount >= 100 -> Color(0xFFEF5350) // Red
-        overCount > 0 -> Color(0xFFFB8C00) // Orange (Tired)
-        ratio >= 0.75f -> Color(0xFFFFB300) // Amber
-        else -> Color(0xFF66BB6A) // Green
+    val estimatedMinutes = (todayTotal * 12) / 60
+    val overlayMood = mascotMoodFor(ratio, estimatedMinutes)
+    val brainLevel = when (overlayMood) {
+        MascotMood.HAPPY -> 1
+        MascotMood.OKAY -> 2
+        MascotMood.TIRED -> 3
+        MascotMood.WORN_OUT -> 4
+        MascotMood.DESTROYED -> 5
+        MascotMood.HYPNOTIZED -> 1
     }
 
     // Animated states for controlling the pulsing/shaking trigger
@@ -499,7 +496,7 @@ fun OverlayScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            // Animated Brain Emoji stage
+            // Animated HD Brain icon
             Box(
                 modifier = Modifier.graphicsLayer {
                     scaleX = smoothScale
@@ -508,9 +505,10 @@ fun OverlayScreen(
                 },
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = brainEmoji,
-                    fontSize = 18.sp
+                AnimatedBrain(
+                    level = brainLevel,
+                    size = 30.dp,
+                    minAnimatedSize = 24.dp
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))

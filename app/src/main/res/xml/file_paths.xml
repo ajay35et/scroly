@@ -3,4 +3,7 @@
     <files-path
         name="debug_logs"
         path="debug/" />
+    <cache-path
+        name="updates"
+        path="updates/" />
 </paths>

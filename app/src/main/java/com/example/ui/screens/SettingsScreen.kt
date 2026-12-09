@@ -39,7 +39,6 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material3.AlertDialog
@@ -62,7 +61,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -74,9 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
 import com.example.ui.components.HomeWidgetPreviewPair
-import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.DangerCrimson
-import com.example.ui.theme.DeepAmberBrown
 import com.example.ui.theme.GlassStrokeMedium
 import com.example.ui.theme.GlassStrokeSoft
 import com.example.ui.theme.GoldPrimary
@@ -93,13 +89,11 @@ import com.example.ui.theme.ScrolySectionHeader
 import com.example.ui.theme.ScrolySlider
 import com.example.ui.theme.ScrolyStatusPill
 import com.example.ui.theme.ScrolySwitch
-import com.example.ui.theme.TextPureWhite
 import com.example.ui.theme.TextSecondaryWarm
 import com.example.ui.theme.TextWarmGrey
 import com.example.ui.theme.TextWarmWhite
 import com.example.ui.theme.WarmCardSubtle
 import com.example.ui.theme.WarmCardSurface
-import com.example.ui.theme.WarmCream
 import com.example.ui.theme.WarmObsidianBg
 import com.example.ui.theme.WinGreen
 import com.example.ui.theme.WinGreenChipBg
@@ -112,8 +106,7 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    repository: ScrollRepository,
-    onOpenPaywall: () -> Unit = {}
+    repository: ScrollRepository
 ) {
     var accountSubTab by remember { mutableIntStateOf(0) } // 0 = Settings, 1 = Trophies
 
@@ -132,24 +125,7 @@ fun SettingsScreen(
         ) {
             ScrolyScreenHeader(
                 eyebrow = "Profile, widgets & shield",
-                title = "Account",
-                trailing = {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(GoldPrimary)
-                            .testTag("account_pro_pill")
-                            .clickable { onOpenPaywall() }
-                            .padding(horizontal = 13.dp, vertical = 7.dp)
-                    ) {
-                        Text(
-                            text = "👑 Pro",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = OnGoldDark,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
+                title = "Account"
             )
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -191,7 +167,7 @@ fun SettingsScreen(
             modifier = Modifier.weight(1f)
         ) { tab ->
             if (tab == 0) {
-                AccountPreferencesContent(repository = repository, onOpenPaywall = onOpenPaywall)
+                AccountPreferencesContent(repository = repository)
             } else {
                 AchievementsScreen(repository = repository, showTopHeader = false)
             }
@@ -201,8 +177,7 @@ fun SettingsScreen(
 
 @Composable
 private fun AccountPreferencesContent(
-    repository: ScrollRepository,
-    onOpenPaywall: () -> Unit
+    repository: ScrollRepository
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -217,7 +192,6 @@ private fun AccountPreferencesContent(
     val vibrationsEnabled by repository.preferencesManager.vibrationsEnabledFlow.collectAsState(initial = true)
     val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = 0.85f)
 
-    var widgetPreviewScene by remember { mutableStateOf(MoodScene.MORNING) }
     var importText by remember { mutableStateOf("") }
     var showImportDialog by remember { mutableStateOf(false) }
 
@@ -260,88 +234,14 @@ private fun AccountPreferencesContent(
                 .widthIn(max = 600.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Pro Upgrade Card
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(Color(0xFF3A2908), Color(0xFF292720))
-                        )
-                    )
-                    .border(1.dp, GoldPrimary.copy(alpha = 0.50f), RoundedCornerShape(24.dp))
-                    .testTag("account_pro_card")
-                    .clickable { onOpenPaywall() }
-                    .padding(18.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "👑 Unlock Scroly Pro",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = GoldPrimary
-                        )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = "Strict bedtime locks, friend battles & mood themes.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondaryWarm
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(GoldPrimary)
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
-                    ) {
-                        Text(
-                            text = "Try free",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = OnGoldDark,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
-            }
-
-            // Home-Screen Widget Preview (Small + Medium with scene gradients)
+            // Home-Screen Widget Preview (Small + Medium with fixed default scene)
             Column {
                 SettingsGroupHeader("Home-screen widgets")
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MoodScene.entries.forEach { scene ->
-                        val selected = widgetPreviewScene == scene
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (selected) GoldPrimary else WarmCardSurface)
-                                .border(1.dp, if (selected) GoldPrimary else GlassStrokeSoft, CircleShape)
-                                .clickable { widgetPreviewScene = scene }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = scene.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (selected) OnGoldDark else TextWarmGrey
-                            )
-                        }
-                    }
-                }
                 HomeWidgetPreviewPair(
                     todayCount = todayScroll.total,
                     dailyGoal = dailyGoal,
                     streak = currentStreak,
-                    scene = widgetPreviewScene
+                    scene = MoodScene.MORNING
                 )
             }
 

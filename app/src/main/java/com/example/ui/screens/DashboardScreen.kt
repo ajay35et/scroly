@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -38,7 +37,6 @@ import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NaturePeople
-import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -50,8 +48,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -73,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -83,14 +80,13 @@ import androidx.compose.ui.unit.sp
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
 import com.example.ui.components.MascotProgressRing
-import com.example.ui.components.StreakFlameBadge
-import com.example.ui.components.mascotMoodForRatio
+import com.example.ui.components.UpdateDownloadIcon
+import com.example.ui.components.mascotMoodFor
 import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.BrainPink
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.FacebookColor
-import com.example.ui.theme.GlassFillLight
 import com.example.ui.theme.GlassStrokeMedium
 import com.example.ui.theme.GlassStrokeSoft
 import com.example.ui.theme.GoldLockBadge
@@ -99,10 +95,11 @@ import com.example.ui.theme.InfoCyan
 import com.example.ui.theme.InstagramColor
 import com.example.ui.theme.LeaderboardMagenta
 import com.example.ui.theme.LeaderboardPlum
-import com.example.ui.theme.MoodScene
+import com.example.ui.theme.SceneLosingStops
+import com.example.ui.theme.SceneMorningStops
+import com.example.ui.theme.SceneWinStops
 import com.example.ui.theme.ScrolyCard
 import com.example.ui.theme.ScrolyIconBadge
-import com.example.ui.theme.ScrolyOutlinedButton
 import com.example.ui.theme.ScrolyPrimaryButton
 import com.example.ui.theme.ScrolySectionHeader
 import com.example.ui.theme.ScrolySlider
@@ -124,16 +121,13 @@ import com.example.ui.theme.WinGreenChipBg
 import com.example.ui.theme.YoutubeColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.Calendar
 import kotlin.math.max
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
     repository: ScrollRepository,
-    onOpenBattle: () -> Unit = {},
-    onOpenPaywall: () -> Unit = {},
-    onOpenMoodResult: (isWin: Boolean) -> Unit = {}
+    onOpenBattle: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
@@ -142,14 +136,11 @@ fun DashboardScreen(
     val allScrolls by repository.allDailyScrolls.collectAsState(initial = emptyList())
     val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
     val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = true)
-    val currentStreak by repository.preferencesManager.currentStreakFlow.collectAsState(initial = 0)
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
     val userAvatarUri by repository.preferencesManager.userAvatarUriFlow.collectAsState(initial = "")
-    val achievements by repository.allAchievements.collectAsState(initial = emptyList())
 
     var showProfileDialog by remember { mutableStateOf(false) }
     var showLockSheet by remember { mutableStateOf(false) }
-    var manualSceneOverride by remember { mutableStateOf<MoodScene?>(null) }
 
     var isLoading by remember { mutableStateOf(true) }
     LaunchedEffect(todayScroll, allScrolls) {
@@ -171,29 +162,33 @@ fun DashboardScreen(
     val remainingGoal = max(0, dailyGoal - todayScroll.total)
     val overBy = max(0, todayScroll.total - dailyGoal)
     val isOverLimit = todayScroll.total >= dailyGoal && dailyGoal > 0
-    val mascotMood = mascotMoodForRatio(rawRatio)
-
-    // Pick natural scene from state & time of day unless user tapped a mood scene preview
-    val autoScene = remember(isOverLimit, currentStreak, rawRatio) {
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        when {
-            isOverLimit -> MoodScene.LOSING
-            currentStreak > 0 && rawRatio < 0.35f -> MoodScene.WIN
-            hour in 6..18 -> MoodScene.MORNING
-            else -> MoodScene.NIGHT
-        }
+    val estimatedMinutes = remember(todayScroll.total) {
+        (todayScroll.total * 12) / 60
     }
-    val activeScene = manualSceneOverride ?: autoScene
+    val mascotMood = mascotMoodFor(rawRatio, estimatedMinutes)
+
+    // Smooth lightweight auto-cycling background gradient: red -> blue -> green -> red
+    val bgTransition = rememberInfiniteTransition(label = "home_bg_cycle")
+    val bgPhase by bgTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 24000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "home_bg_phase"
+    )
+    val heroGradientStops = when {
+        bgPhase < 1f -> List(3) { i -> lerp(SceneLosingStops[i], SceneMorningStops[i], bgPhase) }
+        bgPhase < 2f -> List(3) { i -> lerp(SceneMorningStops[i], SceneWinStops[i], bgPhase - 1f) }
+        else -> List(3) { i -> lerp(SceneWinStops[i], SceneLosingStops[i], bgPhase - 2f) }
+    } + WarmObsidianBg
 
     val weeklyAverage = remember(allScrolls) {
         if (allScrolls.isEmpty()) 0 else {
             val total = allScrolls.take(7).sumOf { it.total }
             total / max(1, allScrolls.take(7).size)
         }
-    }
-
-    val estimatedMinutes = remember(todayScroll.total) {
-        (todayScroll.total * 12) / 60
     }
 
     val productivityScore = remember(todayScroll.total, dailyGoal) {
@@ -234,14 +229,12 @@ fun DashboardScreen(
         overBy > 0 -> "Over your limit"
         isOverLimit -> "Lao, mobile do idhar"
         rawRatio >= 0.70f -> "Easy there 🧠"
-        currentStreak >= 3 -> "Defend your crown 👑"
         else -> "Brain feeling fresh"
     }
     val heroSubtitle = when {
-        isOverLimit -> "Fresh start tomorrow — lock reels now?"
+        isOverLimit -> "Daily limit reached — lock reels now?"
         rawRatio >= 0.70f -> "Only $remainingGoal reels left before shield locks"
-        currentStreak > 0 -> "Day $currentStreak streak alive 🔥 keep it rolling"
-        else -> "Keep reels under $dailyGoal to ignite your streak"
+        else -> "Daily limit: $dailyGoal reels"
     }
 
     Column(
@@ -251,15 +244,11 @@ fun DashboardScreen(
             .verticalScroll(scrollState),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Dynamic Scene Gradient Hero Canvas (top half melts cleanly into #0A0907)
+        // Auto-cycling red -> blue -> green gradient melting cleanly into #0A0907
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        colors = activeScene.stops + listOf(WarmObsidianBg)
-                    )
-                )
+                .background(Brush.verticalGradient(colors = heroGradientStops))
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             contentAlignment = Alignment.TopCenter
         ) {
@@ -269,7 +258,7 @@ fun DashboardScreen(
                     .widthIn(max = 600.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Top bar: Greeting + Scene Mood switcher + Avatar
+                // Top bar: Greeting + Avatar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -291,35 +280,20 @@ fun DashboardScreen(
                         )
                     }
 
+                    // Update icon (when postponed/minimized) + Clickable profile avatar
+                    val initials = remember(userName) {
+                        userName.split(" ")
+                            .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+                            .take(2)
+                            .joinToString("")
+                            .ifEmpty { "SG" }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Pro Crown pill
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(GoldPrimary.copy(alpha = 0.20f))
-                                .border(1.dp, GoldPrimary.copy(alpha = 0.50f), CircleShape)
-                                .testTag("today_pro_button")
-                                .clickable { onOpenPaywall() }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Text(
-                                text = "👑 Pro",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = GoldPrimary
-                            )
-                        }
+                        UpdateDownloadIcon()
 
-                        // Clickable profile avatar
-                        val initials = remember(userName) {
-                            userName.split(" ")
-                                .mapNotNull { it.firstOrNull()?.uppercaseChar() }
-                                .take(2)
-                                .joinToString("")
-                                .ifEmpty { "SG" }
-                        }
                         Box(
                             modifier = Modifier
                                 .size(44.dp)
@@ -343,49 +317,6 @@ fun DashboardScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Compact Scene Mood Pills (Night / Morning / Win / Losing)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MoodScene.entries.forEach { scene ->
-                        val isSelected = activeScene == scene
-                        val emoji = when (scene) {
-                            MoodScene.NIGHT -> "🌙"
-                            MoodScene.MORNING -> "☀️"
-                            MoodScene.WIN -> "🏆"
-                            MoodScene.LOSING -> "😴"
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(
-                                    if (isSelected) Color.White.copy(alpha = 0.22f)
-                                    else Color.Black.copy(alpha = 0.25f)
-                                )
-                                .border(
-                                    1.dp,
-                                    if (isSelected) GoldPrimary else GlassStrokeSoft,
-                                    CircleShape
-                                )
-                                .clickable {
-                                    manualSceneOverride = if (manualSceneOverride == scene) null else scene
-                                }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = "$emoji ${scene.label}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isSelected) WarmCream else TextSecondaryWarm
-                            )
-                        }
-                    }
-                }
-
                 Spacer(modifier = Modifier.height(22.dp))
 
                 // HERO ELEMENT: Progress Ring with Bouncing Pink Brain Mascot
@@ -393,7 +324,7 @@ fun DashboardScreen(
                     progress = rawRatio,
                     mood = mascotMood,
                     size = 212.dp,
-                    showCrown = !isOverLimit && currentStreak > 0
+                    showCrown = false
                 )
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -465,63 +396,7 @@ fun DashboardScreen(
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Streak Flame Card
-            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        StreakFlameBadge(isActive = currentStreak > 0, size = 50.dp)
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column {
-                            Text(
-                                text = if (currentStreak > 0) "$currentStreak day streak 🔥" else "Streak back to 0",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextWarmWhite
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = if (currentStreak > 0) "Defend your crown today" else "Win it back today?",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextWarmGrey
-                            )
-                        }
-                    }
-
-                    // Quick Win / Roast state celebration buttons
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(WinGreenChipBg)
-                                .border(1.dp, WinGreen.copy(alpha = 0.4f), CircleShape)
-                                .testTag("preview_win_state")
-                                .clickable { onOpenMoodResult(true) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("🏆 Win", style = MaterialTheme.typography.labelSmall, color = WinGreen)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(DangerRed.copy(alpha = 0.22f))
-                                .border(1.dp, DangerCrimson.copy(alpha = 0.5f), CircleShape)
-                                .testTag("preview_lose_state")
-                                .clickable { onOpenMoodResult(false) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("😴 Roast", style = MaterialTheme.typography.labelSmall, color = BrainPink)
-                        }
-                    }
-                }
-            }
-
-            // 2. Friend Battle / Podium Entry Banner (Plum -> Magenta gradient)
+            // 1. Friend Battle / Podium Entry Banner (Plum -> Magenta gradient)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
