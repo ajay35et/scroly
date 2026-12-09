@@ -11,6 +11,8 @@ import android.widget.RemoteViews
 import com.example.R
 import com.example.ScrollApplication
 import com.example.data.DailyScroll
+import com.example.ui.components.brainLevelFor
+import com.example.ui.components.mascotMoodFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -99,10 +101,15 @@ class ScrollWidgetProvider : AppWidgetProvider() {
                     hour in 6..18 -> R.drawable.widget_bg_morning
                     else -> R.drawable.widget_background
                 }
-                val mascotRes = if (isOver || (dailyGoal > 0 && todayScroll.total >= dailyGoal * 0.8f)) {
-                    R.drawable.ic_widget_brain_tired
-                } else {
-                    R.drawable.ic_widget_brain_happy
+                val ratio = if (dailyGoal > 0) todayScroll.total.toFloat() / dailyGoal.toFloat() else 0f
+                val estimatedMinutes = (todayScroll.total * 12) / 60
+                val mood = mascotMoodFor(ratio, estimatedMinutes)
+                val mascotRes = when (brainLevelFor(mood)) {
+                    1 -> R.drawable.brain_widget_1
+                    2 -> R.drawable.brain_widget_2
+                    3 -> R.drawable.brain_widget_3
+                    4 -> R.drawable.brain_widget_4
+                    else -> R.drawable.brain_widget_5
                 }
 
                 val mainActivityIntent = Intent(context, Class.forName("com.example.MainActivity")).apply {

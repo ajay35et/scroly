@@ -48,7 +48,7 @@ import androidx.savedstate.SavedStateRegistryOwner
 import com.example.ScrollApplication
 import com.example.data.DailyScroll
 import com.example.ui.components.AnimatedBrain
-import com.example.ui.components.MascotMood
+import com.example.ui.components.brainLevelFor
 import com.example.ui.components.mascotMoodFor
 import com.example.utils.MotivationalMessages
 import kotlinx.coroutines.*
@@ -362,14 +362,7 @@ fun OverlayScreen(
     val overCount = todayTotal - dailyGoal
     val estimatedMinutes = (todayTotal * 12) / 60
     val overlayMood = mascotMoodFor(ratio, estimatedMinutes)
-    val brainLevel = when (overlayMood) {
-        MascotMood.HAPPY -> 1
-        MascotMood.OKAY -> 2
-        MascotMood.TIRED -> 3
-        MascotMood.WORN_OUT -> 4
-        MascotMood.DESTROYED -> 5
-        MascotMood.HYPNOTIZED -> 1
-    }
+    val brainLevel = brainLevelFor(overlayMood)
 
     // Animated states for controlling the pulsing/shaking trigger
     var isAnimActive by remember { mutableStateOf(false) }

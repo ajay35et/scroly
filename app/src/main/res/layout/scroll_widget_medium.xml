@@ -88,7 +88,8 @@
         android:layout_width="76dp"
         android:layout_height="76dp"
         android:layout_marginStart="12dp"
-        android:src="@drawable/ic_widget_brain_happy"
+        android:scaleType="fitCenter"
+        android:src="@drawable/brain_widget_1"
         android:contentDescription="Brain mascot" />
 
 </LinearLayout>

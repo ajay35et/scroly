@@ -103,13 +103,21 @@ fun mascotMoodFor(ratio: Float, estimatedMinutes: Int): MascotMood {
     return if (timeMood.ordinal > ratioMood.ordinal) timeMood else ratioMood
 }
 
-private fun moodToAnimatedLevel(mood: MascotMood): Int? = when (mood) {
+/**
+ * Maps a [MascotMood] to the 1..5 brain mascot asset level shared by the overlay, widget, and in-app UI.
+ */
+fun brainLevelFor(mood: MascotMood): Int = when (mood) {
     MascotMood.HAPPY -> 1
     MascotMood.OKAY -> 2
     MascotMood.TIRED -> 3
     MascotMood.WORN_OUT -> 4
     MascotMood.DESTROYED -> 5
+    MascotMood.HYPNOTIZED -> 1
+}
+
+private fun moodToAnimatedLevel(mood: MascotMood): Int? = when (mood) {
     MascotMood.HYPNOTIZED -> null
+    else -> brainLevelFor(mood)
 }
 
 /**
@@ -876,7 +884,9 @@ fun HomeWidgetPreviewPair(
 ) {
     val leftCount = max(0, dailyGoal - todayCount)
     val isOver = todayCount >= dailyGoal && dailyGoal > 0
-    val mood = mascotMoodForRatio(if (dailyGoal > 0) todayCount.toFloat() / dailyGoal else 0f)
+    val ratio = if (dailyGoal > 0) todayCount.toFloat() / dailyGoal.toFloat() else 0f
+    val estimatedMinutes = (todayCount * 12) / 60
+    val mood = mascotMoodFor(ratio, estimatedMinutes)
     val statusLine = if (isOver) "${todayCount - dailyGoal} over $dailyGoal 😴" else "$leftCount left of $dailyGoal"
 
     Row(
