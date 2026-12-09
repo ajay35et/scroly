@@ -1,12 +1,12 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.EaseInOutSine
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,7 +14,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,27 +29,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Facebook
-import androidx.compose.material.icons.rounded.PhotoCamera
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -62,39 +54,81 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
-import com.example.data.ScrollTimeline
+import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.FacebookColor
+import com.example.ui.theme.GlassStrokeSoft
+import com.example.ui.theme.GoldPrimary
+import com.example.ui.theme.InfoCyan
 import com.example.ui.theme.InstagramColor
+import com.example.ui.theme.OnGoldDark
 import com.example.ui.theme.ScrolyCard
 import com.example.ui.theme.ScrolyScreenHeader
+import com.example.ui.theme.ScrolySectionHeader
 import com.example.ui.theme.ScrolyStatusPill
-import com.example.ui.theme.ScrolyTheme
+import com.example.ui.theme.ScrolyTextStyles
+import com.example.ui.theme.TextPureWhite
+import com.example.ui.theme.TextSecondaryWarm
+import com.example.ui.theme.TextWarmGrey
+import com.example.ui.theme.TextWarmWhite
+import com.example.ui.theme.WarmCardSubtle
+import com.example.ui.theme.WarmCardSurface
+import com.example.ui.theme.WarmObsidianBg
 import com.example.ui.theme.YoutubeColor
 import java.text.SimpleDateFormat
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 import kotlin.math.max
 
 @Composable
 fun AnalyticsScreen(
-    repository: ScrollRepository
+    repository: ScrollRepository,
+    showTopHeader: Boolean = true
 ) {
-    val scrollState = rememberScrollState()
-
     val allScrolls by repository.allDailyScrolls.collectAsState(initial = emptyList())
-    val timelineEvents by repository.getTodayTimelineFlow().collectAsState(initial = emptyList())
+    val scrollState = rememberScrollState()
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Weekly, 1 = Monthly
 
-    var selectedTab by remember { mutableStateOf(0) } // 0 = Weekly, 1 = Monthly
+    val calendar = remember { Calendar.getInstance() }
+    val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
+    val dayNameFormat = remember { SimpleDateFormat("EEE", Locale.getDefault()) }
 
-    val sevenDayTotal = remember(allScrolls) { allScrolls.take(7).sumOf { it.total } }
+    val weeklyData = remember(allScrolls) {
+        val list = mutableListOf<Pair<String, DailyScroll>>()
+        val tempCal = Calendar.getInstance()
+        for (i in 6 downTo 0) {
+            tempCal.timeInMillis = calendar.timeInMillis
+            tempCal.add(Calendar.DAY_OF_YEAR, -i)
+            val dateStr = dateFormat.format(tempCal.time)
+            val dayLabel = dayNameFormat.format(tempCal.time)
+            val record = allScrolls.find { it.date == dateStr } ?: DailyScroll(date = dateStr)
+            list.add(dayLabel to record)
+        }
+        list
+    }
+
+    val monthlyData = remember(allScrolls) {
+        val list = mutableListOf<Pair<String, DailyScroll>>()
+        val tempCal = Calendar.getInstance()
+        val shortFormat = SimpleDateFormat("dd", Locale.getDefault())
+        for (i in 29 downTo 0) {
+            tempCal.timeInMillis = calendar.timeInMillis
+            tempCal.add(Calendar.DAY_OF_YEAR, -i)
+            val dateStr = dateFormat.format(tempCal.time)
+            val dayNum = shortFormat.format(tempCal.time)
+            val record = allScrolls.find { it.date == dateStr } ?: DailyScroll(date = dateStr)
+            list.add(dayNum to record)
+        }
+        list
+    }
+
+    val weeklyTotal = remember(weeklyData) { weeklyData.sumOf { it.second.total } }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(WarmObsidianBg)
             .verticalScroll(scrollState)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(
@@ -103,139 +137,86 @@ fun AnalyticsScreen(
                 .widthIn(max = 600.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Spacer(modifier = Modifier.height(6.dp))
+            if (showTopHeader) {
+                ScrolyScreenHeader(
+                    eyebrow = "Scroll insights",
+                    title = "Analytics",
+                    trailing = {
+                        ScrolyStatusPill(
+                            text = "$weeklyTotal / 7d",
+                            color = GoldPrimary
+                        )
+                    }
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
 
-            ScrolyScreenHeader(
-                eyebrow = "Discipline Analytics",
-                title = "Historic Insights",
-                trailing = {
-                    ScrolyStatusPill(
-                        text = "$sevenDayTotal / 7D",
-                        color = MaterialTheme.colorScheme.secondary
-                    )
-                }
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            // Sleek BrainPal-inspired Pill Segmented Switcher
+            // Pill Segmented Tab Switcher (Weekly / Monthly)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(ScrolyTheme.colors.cardElevated)
-                    .border(1.dp, ScrolyTheme.colors.cardBorder, RoundedCornerShape(18.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    .clip(CircleShape)
+                    .background(WarmCardSurface)
+                    .border(1.dp, GlassStrokeSoft, CircleShape)
+                    .padding(4.dp)
             ) {
-                AnalyticsSegmentButton(
-                    label = "Weekly",
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("analytics_tab_weekly")
-                )
-                AnalyticsSegmentButton(
-                    label = "Monthly",
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("analytics_tab_monthly")
-                )
+                listOf("Weekly", "Monthly").forEachIndexed { index, label ->
+                    val isSelected = selectedTab == index
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(if (isSelected) GoldPrimary else Color.Transparent)
+                            .testTag("analytics_tab_${label.lowercase()}")
+                            .clickable { selectedTab = index }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isSelected) OnGoldDark else TextWarmGrey,
+                            fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            AnimatedContent(
+                targetState = selectedTab,
+                transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                label = "analytics_chart_switch"
+            ) { tab ->
+                if (tab == 0) {
+                    WeeklyBarChart(weeklyData = weeklyData)
+                } else {
+                    MonthlyLineChart(monthlyData = monthlyData)
+                }
             }
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Render custom visual charts based on active tab
-            AnimatedContent(
-                targetState = selectedTab,
-                transitionSpec = {
-                    fadeIn(tween(200)) togetherWith fadeOut(tween(150))
-                },
-                label = "tabs"
-            ) { tab ->
-                if (tab == 0) {
-                    WeeklyBarChart(scrolls = allScrolls)
-                } else {
-                    MonthlyLineChart(scrolls = allScrolls)
-                }
-            }
+            ScrolySectionHeader(
+                title = "Usage timeline",
+                accentColor = GoldPrimary,
+                trailing = "${allScrolls.size} days"
+            )
 
-            Spacer(modifier = Modifier.height(32.dp))
+            UsageTimelineList(allScrolls = allScrolls)
+
+            Spacer(modifier = Modifier.height(22.dp))
         }
     }
 }
 
 @Composable
-private fun AnalyticsSegmentButton(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val bgColor by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
-        animationSpec = tween(200),
-        label = "segment_bg"
-    )
-    val textColor by animateColorAsState(
-        targetValue = if (selected) Color.White else ScrolyTheme.colors.textSecondary,
-        animationSpec = tween(200),
-        label = "segment_text"
-    )
+fun WeeklyBarChart(weeklyData: List<Pair<String, DailyScroll>>) {
+    val maxVal = remember(weeklyData) { max(10, weeklyData.maxOfOrNull { it.second.total } ?: 10) }
+    var selectedDayIndex by remember { mutableStateOf<Int?>(null) }
 
-    Box(
-        modifier = modifier
-            .height(44.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(bgColor)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            color = textColor,
-            fontWeight = FontWeight.Bold
-        )
-    }
-}
-
-@Composable
-fun WeeklyBarChart(scrolls: List<DailyScroll>) {
-    val last7 = remember(scrolls) {
-        val list = scrolls.take(7).reversed()
-        if (list.size < 7) {
-            val dummyList = ArrayList<DailyScroll>()
-            val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            for (i in (6 downTo 0)) {
-                val cal = Calendar.getInstance()
-                cal.add(Calendar.DAY_OF_YEAR, -i)
-                val dateStr = formatter.format(cal.time)
-                val existing = scrolls.find { it.date == dateStr }
-                dummyList.add(existing ?: DailyScroll(dateStr, 0, 0, 0, 0))
-            }
-            dummyList
-        } else list
-    }
-
-    val maxTotal = remember(last7) {
-        max(100, last7.maxOf { it.total })
-    }
-
-    val chartPrimary = MaterialTheme.colorScheme.primary
-    val chartGlow = ScrolyTheme.colors.coralGlow
-    val chartSecondary = MaterialTheme.colorScheme.secondary
-    val trackBg = ScrolyTheme.colors.cardElevated
-    val gridColor = ScrolyTheme.colors.cardBorder
-
-    var selectedIndex by remember { mutableStateOf(last7.lastIndex) }
-
-    ScrolyCard(
-        contentPadding = PaddingValues(20.dp)
-    ) {
+    ScrolyCard(contentPadding = PaddingValues(20.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -243,16 +224,21 @@ fun WeeklyBarChart(scrolls: List<DailyScroll>) {
         ) {
             Column {
                 Text(
-                    text = "Last 7 Days",
+                    text = "7-day scroll volume",
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = TextWarmWhite
                 )
                 Text(
-                    text = "Tap any bar to inspect platform breakdown",
+                    text = "Tap any bar for breakdown",
                     style = MaterialTheme.typography.bodySmall,
-                    color = ScrolyTheme.colors.textMuted
+                    color = TextWarmGrey
                 )
             }
+            Text(
+                text = "Peak $maxVal",
+                style = MaterialTheme.typography.labelMedium,
+                color = GoldPrimary
+            )
         }
 
         Spacer(modifier = Modifier.height(22.dp))
@@ -262,160 +248,107 @@ fun WeeklyBarChart(scrolls: List<DailyScroll>) {
                 .fillMaxWidth()
                 .height(190.dp)
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val width = size.width
-                val height = size.height
-                val chartBottom = height - 24.dp.toPx()
-                val barSpacing = 12.dp.toPx()
-                val totalSpacing = barSpacing * (last7.size + 1)
-                val barWidth = (width - totalSpacing) / last7.size
-
-                // Subtle horizontal reference gridlines
-                for (step in 1..3) {
-                    val lineY = chartBottom * (step / 4f)
-                    drawLine(
-                        color = gridColor.copy(alpha = 0.55f),
-                        start = Offset(0f, lineY),
-                        end = Offset(width, lineY),
-                        strokeWidth = 1.dp.toPx()
-                    )
-                }
-
-                last7.forEachIndexed { index, dailyScroll ->
-                    val isSelected = index == selectedIndex
-                    val ratio = dailyScroll.total.toFloat() / maxTotal.toFloat()
-                    val barHeight = (chartBottom * ratio * 0.88f).coerceAtLeast(
-                        if (dailyScroll.total > 0) 10.dp.toPx() else 0f
-                    )
-
-                    val x = barSpacing + index * (barWidth + barSpacing)
-                    val y = chartBottom - barHeight
-
-                    // Rounded capsule background track
-                    drawRoundRect(
-                        color = if (isSelected) chartPrimary.copy(alpha = 0.14f) else trackBg,
-                        topLeft = Offset(x, 0f),
-                        size = Size(barWidth, chartBottom),
-                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
-                    )
-
-                    if (barHeight > 0) {
-                        val brush = Brush.verticalGradient(
-                            colors = if (isSelected) {
-                                listOf(chartPrimary, chartGlow)
-                            } else {
-                                listOf(chartSecondary.copy(alpha = 0.85f), chartSecondary.copy(alpha = 0.35f))
-                            }
-                        )
-                        drawRoundRect(
-                            brush = brush,
-                            topLeft = Offset(x, y),
-                            size = Size(barWidth, barHeight),
-                            cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
-                        )
-
-                        if (isSelected && barHeight >= 18.dp.toPx()) {
-                            drawCircle(
-                                color = Color.White,
-                                radius = 3.dp.toPx(),
-                                center = Offset(x + barWidth / 2f, y + 8.dp.toPx())
-                            )
-                        }
-                    }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                repeat(4) {
+                    HorizontalDivider(color = GlassStrokeSoft, thickness = 1.dp)
                 }
             }
 
-            // Invisible touch overlays for bar selection
             Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = 22.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.Bottom
             ) {
-                last7.forEachIndexed { index, _ ->
-                    Box(
+                weeklyData.forEachIndexed { index, (dayLabel, scroll) ->
+                    val targetHeightFraction = (scroll.total.toFloat() / maxVal.toFloat()).coerceIn(0.05f, 1f)
+                    val animatedHeightFraction by animateFloatAsState(
+                        targetValue = targetHeightFraction,
+                        animationSpec = tween(durationMillis = 650, easing = EaseInOutSine),
+                        label = "bar_$index"
+                    )
+                    val isSelected = selectedDayIndex == index
+                    val isToday = index == weeklyData.lastIndex
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { selectedIndex = index }
-                    )
+                            .clickable { selectedDayIndex = if (isSelected) null else index },
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        if (scroll.total > 0 || isSelected) {
+                            Text(
+                                text = "${scroll.total}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected || isToday) GoldPrimary else TextSecondaryWarm
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight(0.76f)
+                                .width(22.dp),
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .fillMaxHeight(animatedHeightFraction)
+                                    .clip(RoundedCornerShape(topStart = 9.dp, topEnd = 9.dp, bottomStart = 4.dp, bottomEnd = 4.dp))
+                                    .background(
+                                        when {
+                                            isSelected || isToday -> Brush.verticalGradient(listOf(GoldPrimary, AmberGlow))
+                                            scroll.total > 0 -> Brush.verticalGradient(
+                                                listOf(InfoCyan.copy(alpha = 0.85f), InfoCyan.copy(alpha = 0.32f))
+                                            )
+                                            else -> Brush.verticalGradient(listOf(WarmCardSubtle, WarmCardSubtle))
+                                        }
+                                    )
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Text(
+                            text = dayLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSelected || isToday) GoldPrimary else TextWarmGrey,
+                            fontWeight = if (isToday) FontWeight.ExtraBold else FontWeight.Medium
+                        )
+                    }
                 }
             }
+        }
 
-            // Day labels at bottom
+        selectedDayIndex?.let { index ->
+            val (label, data) = weeklyData[index]
+            Spacer(modifier = Modifier.height(16.dp))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(WarmCardSubtle)
+                    .border(1.dp, GlassStrokeSoft, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                last7.forEachIndexed { index, dailyScroll ->
-                    val isSelected = index == selectedIndex
-                    val dayLabel = try {
-                        val date = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).parse(dailyScroll.date)
-                        SimpleDateFormat("EEE", Locale.getDefault()).format(date ?: Date())
-                    } catch (_: Exception) {
-                        ""
-                    }
-                    Text(
-                        text = dayLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isSelected) MaterialTheme.colorScheme.primary else ScrolyTheme.colors.textMuted,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.width(34.dp)
-                    )
-                }
-            }
-        }
-
-        // Detailed platform stats card for selected week day
-        val selectedScroll = last7.getOrNull(selectedIndex)
-        if (selectedScroll != null) {
-            Spacer(modifier = Modifier.height(18.dp))
-
-            val dateLabel = try {
-                val date = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).parse(selectedScroll.date)
-                SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(date ?: Date())
-            } catch (_: Exception) {
-                selectedScroll.date
-            }
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = ScrolyTheme.colors.cardElevated),
-                border = BorderStroke(1.dp, ScrolyTheme.colors.cardBorder),
-                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = dateLabel,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        ScrolyStatusPill(
-                            text = "${selectedScroll.total} SWIPES",
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        PlatformDetailItem("Instagram", selectedScroll.instagram, InstagramColor)
-                        PlatformDetailItem("YouTube", selectedScroll.youtube, YoutubeColor)
-                        PlatformDetailItem("Facebook", selectedScroll.facebook, FacebookColor)
-                    }
+                Text(
+                    text = "$label (${data.date})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextWarmWhite
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("IG ${data.instagram}", style = MaterialTheme.typography.labelSmall, color = InstagramColor)
+                    Text("YT ${data.youtube}", style = MaterialTheme.typography.labelSmall, color = YoutubeColor)
+                    Text("FB ${data.facebook}", style = MaterialTheme.typography.labelSmall, color = FacebookColor)
                 }
             }
         }
@@ -423,61 +356,11 @@ fun WeeklyBarChart(scrolls: List<DailyScroll>) {
 }
 
 @Composable
-fun PlatformDetailItem(name: String, count: Int, color: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(color)
-            )
-            Spacer(modifier = Modifier.width(5.dp))
-            Text(
-                text = name,
-                style = MaterialTheme.typography.bodySmall,
-                color = ScrolyTheme.colors.textSecondary
-            )
-        }
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "$count swipes",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-    }
-}
+fun MonthlyLineChart(monthlyData: List<Pair<String, DailyScroll>>) {
+    val maxVal = remember(monthlyData) { max(20, monthlyData.maxOfOrNull { it.second.total } ?: 20) }
+    val monthTotal = remember(monthlyData) { monthlyData.sumOf { it.second.total } }
 
-@Composable
-fun MonthlyLineChart(scrolls: List<DailyScroll>) {
-    val last30 = remember(scrolls) {
-        val list = scrolls.take(30).reversed()
-        if (list.size < 30) {
-            val dummyList = ArrayList<DailyScroll>()
-            val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            for (i in (29 downTo 0)) {
-                val cal = Calendar.getInstance()
-                cal.add(Calendar.DAY_OF_YEAR, -i)
-                val dateStr = formatter.format(cal.time)
-                val existing = scrolls.find { it.date == dateStr }
-                dummyList.add(existing ?: DailyScroll(dateStr, 0, 0, 0, 0))
-            }
-            dummyList
-        } else list
-    }
-
-    val maxTotal = remember(last30) {
-        max(100, last30.maxOf { it.total })
-    }
-    val monthlyTotal = remember(last30) { last30.sumOf { it.total } }
-
-    val chartPrimary = MaterialTheme.colorScheme.primary
-    val chartSecondary = MaterialTheme.colorScheme.secondary
-    val gridColor = ScrolyTheme.colors.cardBorder
-
-    ScrolyCard(
-        contentPadding = PaddingValues(20.dp)
-    ) {
+    ScrolyCard(contentPadding = PaddingValues(20.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -485,222 +368,166 @@ fun MonthlyLineChart(scrolls: List<DailyScroll>) {
         ) {
             Column {
                 Text(
-                    text = "Last 30 Days Trend",
+                    text = "30-day scroll trend",
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = TextWarmWhite
                 )
                 Text(
-                    text = "Daily scroll momentum overview",
+                    text = "$monthTotal reels logged this month",
                     style = MaterialTheme.typography.bodySmall,
-                    color = ScrolyTheme.colors.textMuted
+                    color = TextWarmGrey
                 )
             }
-            ScrolyStatusPill(
-                text = "$monthlyTotal TOTAL",
-                color = MaterialTheme.colorScheme.primary
+            Text(
+                text = "Peak $maxVal",
+                style = MaterialTheme.typography.labelMedium,
+                color = GoldPrimary
             )
         }
 
         Spacer(modifier = Modifier.height(22.dp))
 
-        Box(
+        Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(190.dp)
+                .height(180.dp)
+                .padding(horizontal = 4.dp)
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val width = size.width
-                val height = size.height - 24.dp.toPx()
-                val pointSpacing = width / (last30.size - 1)
+            val width = size.width
+            val height = size.height
+            val stepX = width / (monthlyData.size - 1).coerceAtLeast(1)
 
-                for (step in 1..3) {
-                    val lineY = height * (step / 4f)
-                    drawLine(
-                        color = gridColor.copy(alpha = 0.55f),
-                        start = Offset(0f, lineY),
-                        end = Offset(width, lineY),
-                        strokeWidth = 1.dp.toPx()
-                    )
-                }
-
-                val path = Path()
-                val areaPath = Path()
-                var lastX = 0f
-                var lastY = height
-
-                last30.forEachIndexed { index, dailyScroll ->
-                    val ratio = dailyScroll.total.toFloat() / maxTotal.toFloat()
-                    val x = index * pointSpacing
-                    val y = height - (height * ratio * 0.80f) - 4.dp.toPx()
-
-                    if (index == 0) {
-                        path.moveTo(x, y)
-                        areaPath.moveTo(x, height)
-                        areaPath.lineTo(x, y)
-                    } else {
-                        path.lineTo(x, y)
-                        areaPath.lineTo(x, y)
-                    }
-
-                    if (index == last30.size - 1) {
-                        lastX = x
-                        lastY = y
-                        areaPath.lineTo(x, height)
-                        areaPath.close()
-                    }
-                }
-
-                drawPath(
-                    path = areaPath,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(chartPrimary.copy(alpha = 0.28f), Color.Transparent)
-                    )
-                )
-
-                drawPath(
-                    path = path,
-                    brush = Brush.horizontalGradient(listOf(chartSecondary, chartPrimary)),
-                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                // Highlight glowing dot on Today
-                drawCircle(
-                    color = chartPrimary.copy(alpha = 0.30f),
-                    radius = 9.dp.toPx(),
-                    center = Offset(lastX, lastY)
-                )
-                drawCircle(
-                    color = chartPrimary,
-                    radius = 4.5.dp.toPx(),
-                    center = Offset(lastX, lastY)
+            for (i in 0..3) {
+                val y = height * (i / 3f)
+                drawLine(
+                    color = GlassStrokeSoft,
+                    start = Offset(0f, y),
+                    end = Offset(width, y),
+                    strokeWidth = 1.dp.toPx()
                 )
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
+            val linePath = Path()
+            val fillPath = Path()
+
+            monthlyData.forEachIndexed { index, (_, scroll) ->
+                val x = index * stepX
+                val y = height - ((scroll.total.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f) * (height * 0.88f)) - (height * 0.04f)
+                if (index == 0) {
+                    linePath.moveTo(x, y)
+                    fillPath.moveTo(x, height)
+                    fillPath.lineTo(x, y)
+                } else {
+                    linePath.lineTo(x, y)
+                    fillPath.lineTo(x, y)
+                }
+            }
+
+            fillPath.lineTo(width, height)
+            fillPath.close()
+
+            drawPath(
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(GoldPrimary.copy(alpha = 0.34f), Color.Transparent)
+                )
+            )
+            drawPath(
+                path = linePath,
+                brush = Brush.horizontalGradient(listOf(AmberGlow, GoldPrimary)),
+                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("30 days ago", style = MaterialTheme.typography.labelSmall, color = TextWarmGrey)
+            Text("15 days ago", style = MaterialTheme.typography.labelSmall, color = TextWarmGrey)
+            Text("Today", style = MaterialTheme.typography.labelSmall, color = GoldPrimary)
+        }
+    }
+}
+
+@Composable
+fun UsageTimelineList(allScrolls: List<DailyScroll>) {
+    if (allScrolls.isEmpty()) {
+        ScrolyCard(contentPadding = PaddingValues(24.dp)) {
+            Text(
+                text = "No scroll history recorded yet. Once you watch Reels or Shorts, your daily breakdown will show up here 🧠",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextWarmGrey,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        return
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        allScrolls.take(15).forEach { record ->
+            ScrolyCard(
+                cornerRadius = 20.dp,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                Text(
-                    "30 Days Ago",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ScrolyTheme.colors.textMuted
-                )
-                Text(
-                    "Today",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = chartPrimary
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = record.date,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextWarmWhite
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            PlatformStatDot("IG ${record.instagram}", InstagramColor)
+                            PlatformStatDot("YT ${record.youtube}", YoutubeColor)
+                            PlatformStatDot("FB ${record.facebook}", FacebookColor)
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(GoldPrimary.copy(alpha = 0.16f))
+                            .border(1.dp, GoldPrimary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "${record.total}",
+                            style = ScrolyTextStyles.tabularNumberMedium,
+                            color = GoldPrimary,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-fun UsageTimelineList(events: List<ScrollTimeline>) {
-    val reversedEvents = remember(events) { events.reversed() } // newest first
-    val dateFormat = SimpleDateFormat("hh:mm a", Locale.getDefault())
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp)
+private fun PlatformStatDot(text: String, color: Color) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        reversedEvents.forEachIndexed { index, event ->
-            val isFirst = index == 0
-            val isLast = index == reversedEvents.size - 1
-
-            val (brandColor, brandIcon) = when (event.platform.lowercase()) {
-                "instagram" -> InstagramColor to Icons.Rounded.PhotoCamera
-                "youtube" -> YoutubeColor to Icons.Rounded.PlayArrow
-                else -> FacebookColor to Icons.Rounded.Facebook
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Min)
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.width(36.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(2.dp)
-                            .weight(1f)
-                            .background(
-                                if (isFirst) Color.Transparent else ScrolyTheme.colors.cardBorder
-                            )
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(brandColor.copy(alpha = 0.14f))
-                            .border(1.dp, brandColor.copy(alpha = 0.6f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = brandIcon,
-                            contentDescription = null,
-                            tint = brandColor,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .width(2.dp)
-                            .weight(1f)
-                            .background(
-                                if (isLast) Color.Transparent else ScrolyTheme.colors.cardBorder
-                            )
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, ScrolyTheme.colors.cardBorder),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "Swiped in ${event.platform.replaceFirstChar { it.uppercase() }}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Interval interaction logged",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = ScrolyTheme.colors.textMuted
-                            )
-                        }
-
-                        Text(
-                            text = dateFormat.format(Date(event.timestamp)),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ScrolyTheme.colors.textSecondary
-                        )
-                    }
-                }
-            }
-        }
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondaryWarm
+        )
     }
 }

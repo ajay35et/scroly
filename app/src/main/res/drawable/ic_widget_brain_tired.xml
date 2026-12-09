@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Tired Grey-Pink Brain Body -->
+    <path
+        android:fillColor="#B4A9A6"
+        android:strokeColor="#5A1F2A"
+        android:strokeWidth="3"
+        android:strokeLineJoin="round"
+        android:pathData="M32,12 C36,8 44,9 47,15 C54,16 58,25 55,33 C58,41 52,51 43,51 C39,55 34,54 32,51 C30,54 25,55 21,51 C12,51 6,41 9,33 C6,25 10,16 17,15 C20,9 28,8 32,12 Z" />
+    <!-- Top Crease -->
+    <path
+        android:strokeColor="#5A1F2A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M32,12 L32,22" />
+    <!-- Droopy Left Eye + Eye Bag -->
+    <path
+        android:fillColor="#150C10"
+        android:pathData="M23,33 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
+    <path
+        android:strokeColor="#5A1F2A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M18,30 L28,32" />
+    <path
+        android:strokeColor="#5A3B48"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M19,38 Q23,41 27,38" />
+    <!-- Droopy Right Eye + Eye Bag -->
+    <path
+        android:fillColor="#150C10"
+        android:pathData="M41,33 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
+    <path
+        android:strokeColor="#5A1F2A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M36,32 L46,30" />
+    <path
+        android:strokeColor="#5A3B48"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M37,38 Q41,41 45,38" />
+    <!-- Sad Frown -->
+    <path
+        android:strokeColor="#5A1F2A"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M27,44 Q32,40 37,44" />
+</vector>

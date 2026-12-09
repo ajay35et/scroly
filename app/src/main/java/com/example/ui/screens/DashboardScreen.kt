@@ -1,17 +1,13 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.EaseInOutBack
-import androidx.compose.animation.core.EaseInOutSine
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,6 +36,7 @@ import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Facebook
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NaturePeople
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhotoCamera
@@ -52,13 +49,16 @@ import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -70,15 +70,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -88,28 +82,58 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
-import com.example.ui.theme.AmberTertiary
-import com.example.ui.theme.CoralPrimary
-import com.example.ui.theme.CyanSecondary
-import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.components.MascotProgressRing
+import com.example.ui.components.StreakFlameBadge
+import com.example.ui.components.mascotMoodForRatio
+import com.example.ui.theme.AmberGlow
+import com.example.ui.theme.BrainPink
+import com.example.ui.theme.DangerCrimson
+import com.example.ui.theme.DangerRed
 import com.example.ui.theme.FacebookColor
+import com.example.ui.theme.GlassFillLight
+import com.example.ui.theme.GlassStrokeMedium
+import com.example.ui.theme.GlassStrokeSoft
+import com.example.ui.theme.GoldLockBadge
+import com.example.ui.theme.GoldPrimary
+import com.example.ui.theme.InfoCyan
 import com.example.ui.theme.InstagramColor
+import com.example.ui.theme.LeaderboardMagenta
+import com.example.ui.theme.LeaderboardPlum
+import com.example.ui.theme.MoodScene
 import com.example.ui.theme.ScrolyCard
 import com.example.ui.theme.ScrolyIconBadge
+import com.example.ui.theme.ScrolyOutlinedButton
 import com.example.ui.theme.ScrolyPrimaryButton
 import com.example.ui.theme.ScrolySectionHeader
 import com.example.ui.theme.ScrolySlider
 import com.example.ui.theme.ScrolyStatusPill
 import com.example.ui.theme.ScrolySwitch
+import com.example.ui.theme.ScrolyTextStyles
 import com.example.ui.theme.ScrolyTheme
+import com.example.ui.theme.TextPureWhite
+import com.example.ui.theme.TextSecondaryWarm
+import com.example.ui.theme.TextWarmGrey
+import com.example.ui.theme.TextWarmWhite
+import com.example.ui.theme.WarmCardElevated
+import com.example.ui.theme.WarmCardSubtle
+import com.example.ui.theme.WarmCardSurface
+import com.example.ui.theme.WarmCream
+import com.example.ui.theme.WarmObsidianBg
+import com.example.ui.theme.WinGreen
+import com.example.ui.theme.WinGreenChipBg
 import com.example.ui.theme.YoutubeColor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Calendar
 import kotlin.math.max
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
-    repository: ScrollRepository
+    repository: ScrollRepository,
+    onOpenBattle: () -> Unit = {},
+    onOpenPaywall: () -> Unit = {},
+    onOpenMoodResult: (isWin: Boolean) -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
@@ -122,15 +146,18 @@ fun DashboardScreen(
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
     val userAvatarUri by repository.preferencesManager.userAvatarUriFlow.collectAsState(initial = "")
     val achievements by repository.allAchievements.collectAsState(initial = emptyList())
+
     var showProfileDialog by remember { mutableStateOf(false) }
+    var showLockSheet by remember { mutableStateOf(false) }
+    var manualSceneOverride by remember { mutableStateOf<MoodScene?>(null) }
 
     var isLoading by remember { mutableStateOf(true) }
     LaunchedEffect(todayScroll, allScrolls) {
         if (todayScroll.date.isNotEmpty() && allScrolls.isNotEmpty()) {
-            delay(500) // smooth shimmer transition
+            delay(320)
             isLoading = false
         } else {
-            delay(800) // safety fallback
+            delay(500)
             isLoading = false
         }
     }
@@ -140,7 +167,24 @@ fun DashboardScreen(
         return
     }
 
-    // Calculate aggregated metrics (preserved 100%)
+    val rawRatio = if (dailyGoal > 0) todayScroll.total.toFloat() / dailyGoal.toFloat() else 0f
+    val remainingGoal = max(0, dailyGoal - todayScroll.total)
+    val overBy = max(0, todayScroll.total - dailyGoal)
+    val isOverLimit = todayScroll.total >= dailyGoal && dailyGoal > 0
+    val mascotMood = mascotMoodForRatio(rawRatio)
+
+    // Pick natural scene from state & time of day unless user tapped a mood scene preview
+    val autoScene = remember(isOverLimit, currentStreak, rawRatio) {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        when {
+            isOverLimit -> MoodScene.LOSING
+            currentStreak > 0 && rawRatio < 0.35f -> MoodScene.WIN
+            hour in 6..18 -> MoodScene.MORNING
+            else -> MoodScene.NIGHT
+        }
+    }
+    val activeScene = manualSceneOverride ?: autoScene
+
     val weeklyAverage = remember(allScrolls) {
         if (allScrolls.isEmpty()) 0 else {
             val total = allScrolls.take(7).sumOf { it.total }
@@ -149,7 +193,7 @@ fun DashboardScreen(
     }
 
     val estimatedMinutes = remember(todayScroll.total) {
-        (todayScroll.total * 12) / 60 // ~12 seconds of screen time per scroll
+        (todayScroll.total * 12) / 60
     }
 
     val productivityScore = remember(todayScroll.total, dailyGoal) {
@@ -159,8 +203,6 @@ fun DashboardScreen(
             max(0, (100 * (1.0f - ratio)).toInt())
         }
     }
-
-    val remainingGoal = max(0, dailyGoal - todayScroll.total)
 
     val mostUsedPlatform = remember(todayScroll) {
         val list = listOf(
@@ -172,176 +214,323 @@ fun DashboardScreen(
         if (maxPair == null || maxPair.second == 0) "None" else maxPair.first
     }
 
+    val statusPillText = when {
+        overBy > 0 -> "$overBy over $dailyGoal"
+        isOverLimit -> "Limit hit"
+        else -> "$remainingGoal left of $dailyGoal"
+    }
+    val statusPillColor = when {
+        isOverLimit -> DangerCrimson
+        rawRatio >= 0.70f -> AmberGlow
+        else -> WinGreen
+    }
+    val statusPillBg = when {
+        isOverLimit -> DangerRed.copy(alpha = 0.24f)
+        rawRatio >= 0.70f -> AmberGlow.copy(alpha = 0.20f)
+        else -> WinGreenChipBg.copy(alpha = 0.85f)
+    }
+
+    val heroTitle = when {
+        overBy > 0 -> "Over your limit"
+        isOverLimit -> "Lao, mobile do idhar"
+        rawRatio >= 0.70f -> "Easy there 🧠"
+        currentStreak >= 3 -> "Defend your crown 👑"
+        else -> "Brain feeling fresh"
+    }
+    val heroSubtitle = when {
+        isOverLimit -> "Fresh start tomorrow — lock reels now?"
+        rawRatio >= 0.70f -> "Only $remainingGoal reels left before shield locks"
+        currentStreak > 0 -> "Day $currentStreak streak alive 🔥 keep it rolling"
+        else -> "Keep reels under $dailyGoal to ignite your streak"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(scrollState)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .background(WarmObsidianBg)
+            .verticalScroll(scrollState),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        // Dynamic Scene Gradient Hero Canvas (top half melts cleanly into #0A0907)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        colors = activeScene.stops + listOf(WarmObsidianBg)
+                    )
+                )
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 600.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // Top bar: Greeting + Scene Mood switcher + Avatar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Today",
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = TextPureWhite
+                        )
+                        val displayName = remember(userName) {
+                            if (userName.length > 16) userName.take(14) + ".." else userName
+                        }
+                        Text(
+                            text = "Hey $displayName 🧠",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondaryWarm
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // Pro Crown pill
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(GoldPrimary.copy(alpha = 0.20f))
+                                .border(1.dp, GoldPrimary.copy(alpha = 0.50f), CircleShape)
+                                .testTag("today_pro_button")
+                                .clickable { onOpenPaywall() }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                text = "👑 Pro",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = GoldPrimary
+                            )
+                        }
+
+                        // Clickable profile avatar
+                        val initials = remember(userName) {
+                            userName.split(" ")
+                                .mapNotNull { it.firstOrNull()?.uppercaseChar() }
+                                .take(2)
+                                .joinToString("")
+                                .ifEmpty { "SG" }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(WarmCardSurface.copy(alpha = 0.75f))
+                                .border(1.5.dp, GoldPrimary.copy(alpha = 0.7f), CircleShape)
+                                .testTag("profile_avatar_button")
+                                .clickable { showProfileDialog = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (userAvatarUri.isNotEmpty()) {
+                                Text(text = userAvatarUri, fontSize = 20.sp)
+                            } else {
+                                Text(
+                                    text = initials,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = GoldPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Compact Scene Mood Pills (Night / Morning / Win / Losing)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MoodScene.entries.forEach { scene ->
+                        val isSelected = activeScene == scene
+                        val emoji = when (scene) {
+                            MoodScene.NIGHT -> "🌙"
+                            MoodScene.MORNING -> "☀️"
+                            MoodScene.WIN -> "🏆"
+                            MoodScene.LOSING -> "😴"
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSelected) Color.White.copy(alpha = 0.22f)
+                                    else Color.Black.copy(alpha = 0.25f)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isSelected) GoldPrimary else GlassStrokeSoft,
+                                    CircleShape
+                                )
+                                .clickable {
+                                    manualSceneOverride = if (manualSceneOverride == scene) null else scene
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "$emoji ${scene.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected) WarmCream else TextSecondaryWarm
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
+
+                // HERO ELEMENT: Progress Ring with Bouncing Pink Brain Mascot
+                MascotProgressRing(
+                    progress = rawRatio,
+                    mood = mascotMood,
+                    size = 212.dp,
+                    showCrown = !isOverLimit && currentStreak > 0
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Key Number (56sp Black tabular counter)
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "${todayScroll.total}",
+                        style = ScrolyTextStyles.heroCounter,
+                        color = TextPureWhite
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "/ $dailyGoal reels",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextSecondaryWarm,
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Status Pill ("X left of Y" / "Limit hit" / "X over Y")
+                ScrolyStatusPill(
+                    text = statusPillText,
+                    color = statusPillColor,
+                    backgroundColor = statusPillBg,
+                    showPulseDot = true
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = heroTitle,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = TextPureWhite,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = heroSubtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondaryWarm,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                // Primary Gold 56dp Pill CTA ("Lock reels" / "Lock now")
+                ScrolyPrimaryButton(
+                    text = if (dailyProtectionEnabled) "Lock reels" else "Lock now",
+                    icon = Icons.Rounded.Lock,
+                    onClick = { showLockSheet = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("today_lock_button")
+                )
+            }
+        }
+
+        // Body Content on Warm Near-Black (#0A0907)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 600.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .widthIn(max = 600.dp)
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Top Brand & Greeting Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+            // 1. Streak Flame Card
+            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.weight(1f)
                     ) {
-                        val shieldScale by rememberInfiniteTransition(label = "shield_pulse").animateFloat(
-                            initialValue = 0.94f,
-                            targetValue = 1.07f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(1400, easing = EaseInOutBack),
-                                repeatMode = RepeatMode.Reverse
-                            ),
-                            label = "shield_scale"
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Shield,
-                            contentDescription = "App Logo",
-                            tint = MaterialTheme.colorScheme.primary,
+                        StreakFlameBadge(isActive = currentStreak > 0, size = 50.dp)
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column {
+                            Text(
+                                text = if (currentStreak > 0) "$currentStreak day streak 🔥" else "Streak back to 0",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextWarmWhite
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = if (currentStreak > 0) "Defend your crown today" else "Win it back today?",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextWarmGrey
+                            )
+                        }
+                    }
+
+                    // Quick Win / Roast state celebration buttons
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
                             modifier = Modifier
-                                .size(16.dp)
-                                .graphicsLayer(scaleX = shieldScale, scaleY = shieldScale)
-                        )
-                        Text(
-                            text = "SCROLY",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            letterSpacing = 1.5.sp
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        val displayName = remember(userName) {
-                            if (userName.length > 14) userName.take(12) + ".." else userName
+                                .clip(CircleShape)
+                                .background(WinGreenChipBg)
+                                .border(1.dp, WinGreen.copy(alpha = 0.4f), CircleShape)
+                                .testTag("preview_win_state")
+                                .clickable { onOpenMoodResult(true) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("🏆 Win", style = MaterialTheme.typography.labelSmall, color = WinGreen)
                         }
-                        Text(
-                            text = "Hi, $displayName",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-
-                        val unlockedBadges = remember(achievements) {
-                            achievements.filter { it.unlocked }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(DangerRed.copy(alpha = 0.22f))
+                                .border(1.dp, DangerCrimson.copy(alpha = 0.5f), CircleShape)
+                                .testTag("preview_lose_state")
+                                .clickable { onOpenMoodResult(false) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("😴 Roast", style = MaterialTheme.typography.labelSmall, color = BrainPink)
                         }
-
-                        if (unlockedBadges.isNotEmpty()) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                unlockedBadges.take(4).forEach { badge ->
-                                    val (icon, color) = getAchievementIconAndColor(badge.id)
-                                    Box(
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .clip(CircleShape)
-                                            .background(color.copy(alpha = 0.16f))
-                                            .border(1.dp, color.copy(alpha = 0.35f), CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = icon,
-                                            contentDescription = badge.title,
-                                            tint = color,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        } else {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-                            val alpha by infiniteTransition.animateFloat(
-                                initialValue = 0.35f,
-                                targetValue = 1.0f,
-                                animationSpec = infiniteRepeatable(
-                                    animation = tween(1000, easing = LinearEasing),
-                                    repeatMode = RepeatMode.Reverse
-                                ),
-                                label = "alpha"
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(ScrolyTheme.colors.success.copy(alpha = alpha))
-                            )
-                        }
-                    }
-                }
-
-                // Clickable avatar showing profile setup dialog
-                val initials = remember(userName) {
-                    userName.split(" ")
-                        .mapNotNull { it.firstOrNull()?.uppercaseChar() }
-                        .take(2)
-                        .joinToString("")
-                        .ifEmpty { "SG" }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                                    ScrolyTheme.colors.coralGlow.copy(alpha = 0.14f)
-                                )
-                            )
-                        )
-                        .border(
-                            1.5.dp,
-                            Brush.linearGradient(
-                                listOf(MaterialTheme.colorScheme.primary, ScrolyTheme.colors.coralGlow)
-                            ),
-                            CircleShape
-                        )
-                        .testTag("profile_avatar_button")
-                        .clickable { showProfileDialog = true },
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (userAvatarUri.isNotEmpty()) {
-                        Text(
-                            text = userAvatarUri,
-                            fontSize = 21.sp
-                        )
-                    } else {
-                        Text(
-                            text = initials,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
-
-            // 1. BrainPal-Inspired Dynamic Vitality Hero Card
-            HeroProgressCard(todayCount = todayScroll.total, dailyGoal = dailyGoal)
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            // 2. Daily target configuration slider & active protection toggle
-            ScrolyCard(
-                contentPadding = PaddingValues(18.dp)
+            // 2. Friend Battle / Podium Entry Banner (Plum -> Magenta gradient)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Brush.horizontalGradient(listOf(LeaderboardPlum, LeaderboardMagenta)))
+                    .border(1.dp, GlassStrokeMedium, RoundedCornerShape(24.dp))
+                    .testTag("today_battle_banner")
+                    .clickable { onOpenBattle() }
+                    .padding(18.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -350,104 +539,44 @@ fun DashboardScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Daily Scroll Limit",
+                            text = "Weekly Battle 👑",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = GoldPrimary
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = "You're 2nd of 5 friends",
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = TextPureWhite
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Shield active beyond this target",
+                            text = "14h left • Tap to challenge your squad",
                             style = MaterialTheme.typography.bodySmall,
-                            color = ScrolyTheme.colors.textSecondary
+                            color = TextSecondaryWarm
                         )
                     }
+                    Spacer(modifier = Modifier.width(12.dp))
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
-                            .border(
-                                1.dp,
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .clip(CircleShape)
+                            .background(GoldPrimary)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
-                            text = "$dailyGoal swipes",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
+                            text = "Podium →",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ScrolyTheme.colors.onGold,
+                            fontWeight = FontWeight.ExtraBold
                         )
                     }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                ScrolySlider(
-                    value = dailyGoal.toFloat(),
-                    onValueChange = {
-                        coroutineScope.launch {
-                            repository.preferencesManager.setDailyGoal(it.toInt())
-                        }
-                    },
-                    valueRange = 50f..2000f,
-                    steps = 38
-                )
-
-                HorizontalDivider(
-                    color = ScrolyTheme.colors.cardBorder,
-                    modifier = Modifier.padding(vertical = 12.dp)
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ScrolyIconBadge(
-                            icon = Icons.Rounded.Shield,
-                            tint = if (dailyProtectionEnabled) MaterialTheme.colorScheme.primary else ScrolyTheme.colors.textMuted,
-                            contentDescription = "Shield",
-                            size = 38.dp,
-                            iconSize = 19.dp,
-                            cornerRadius = 12.dp
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = "Daily Protection Active",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Instantly restrict apps when reached",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = ScrolyTheme.colors.textSecondary
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    ScrolySwitch(
-                        checked = dailyProtectionEnabled,
-                        onCheckedChange = { checked ->
-                            coroutineScope.launch {
-                                repository.preferencesManager.setDailyProtectionEnabled(checked)
-                            }
-                        },
-                        modifier = Modifier.testTag("dashboard_daily_protection_switch")
-                    )
                 }
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
-
-            // 3. Platform Breakdown Row (Insta, YT, FB grid)
+            // 3. Platform Metrics Row (Instagram, YouTube, Facebook)
             ScrolySectionHeader(
-                title = "Platform Metrics",
-                accentColor = MaterialTheme.colorScheme.primary,
+                title = "Platform counts",
+                accentColor = GoldPrimary,
                 trailing = "${todayScroll.total} total"
             )
 
@@ -463,14 +592,14 @@ fun DashboardScreen(
                     modifier = Modifier.weight(1f)
                 )
                 PlatformMiniCard(
-                    name = "YT",
+                    name = "YouTube",
                     count = todayScroll.youtube,
                     brandColor = YoutubeColor,
                     icon = Icons.Rounded.PlayArrow,
                     modifier = Modifier.weight(1f)
                 )
                 PlatformMiniCard(
-                    name = "FB",
+                    name = "Facebook",
                     count = todayScroll.facebook,
                     brandColor = FacebookColor,
                     icon = Icons.Rounded.Facebook,
@@ -478,12 +607,10 @@ fun DashboardScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
-
-            // 4. Discipline Engine Grid Cards
+            // 4. Discipline Engine Compact Grid
             ScrolySectionHeader(
-                title = "Discipline Engine",
-                accentColor = MaterialTheme.colorScheme.secondary
+                title = "Focus pulse",
+                accentColor = AmberGlow
             )
 
             Row(
@@ -491,94 +618,192 @@ fun DashboardScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 MetricCardPolish(
-                    title = "Productivity",
+                    title = "Focus score",
                     value = "$productivityScore%",
                     subtext = "Mindfulness index",
                     icon = Icons.Rounded.Bolt,
-                    color = CoralPrimary,
+                    color = GoldPrimary,
                     modifier = Modifier.weight(1f)
                 )
                 MetricCardPolish(
-                    title = "Streak",
-                    value = "$currentStreak 🔥",
-                    subtext = "Days under limit",
-                    icon = Icons.Rounded.LocalFireDepartment,
-                    color = AmberTertiary,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                MetricCardPolish(
-                    title = "Weekly Avg",
+                    title = "Weekly avg",
                     value = "$weeklyAverage",
-                    subtext = "swipes / day",
+                    subtext = "reels / day",
                     icon = Icons.Rounded.ShowChart,
-                    color = CyanSecondary,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricCardPolish(
-                    title = "Est. Time",
-                    value = "~${estimatedMinutes}m",
-                    subtext = "minutes swiped",
-                    icon = Icons.Rounded.Timer,
-                    color = EmeraldSuccess,
+                    color = InfoCyan,
                     modifier = Modifier.weight(1f)
                 )
             }
-
-            Spacer(modifier = Modifier.height(10.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 MetricCardPolish(
-                    title = "Most Used",
-                    value = mostUsedPlatform,
-                    subtext = "Active platform",
-                    icon = Icons.Rounded.PieChart,
-                    color = InstagramColor,
+                    title = "Est. time",
+                    value = "~${estimatedMinutes}m",
+                    subtext = "spent scrolling",
+                    icon = Icons.Rounded.Timer,
+                    color = WinGreen,
                     modifier = Modifier.weight(1f)
                 )
                 MetricCardPolish(
-                    title = "Remaining",
-                    value = "$remainingGoal",
-                    subtext = "before shield alerts",
-                    icon = Icons.Rounded.NotificationsActive,
-                    color = MaterialTheme.colorScheme.tertiary,
+                    title = "Top app",
+                    value = mostUsedPlatform,
+                    subtext = "Most active today",
+                    icon = Icons.Rounded.PieChart,
+                    color = BrainPink,
                     modifier = Modifier.weight(1f)
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
-
-            // 5. Segmented Distribution Chart
+            // 5. Segmented Platform Distribution Bar
             DistributionChartPolish(todayScroll = todayScroll)
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 
+    // Bottom Sheet: Quick Lock & Limit Sheet (28dp top radius, drag handle, stacked gold CTA)
+    if (showLockSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showLockSheet = false },
+            sheetState = sheetState,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = WarmCardSurface,
+            contentColor = TextWarmWhite
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    GoldLockBadge(size = 44.dp)
+                    Column {
+                        Text(
+                            text = "Lock reels",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = TextPureWhite
+                        )
+                        Text(
+                            text = "Shield snaps shut as soon as you hit your budget.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextWarmGrey
+                        )
+                    }
+                }
+
+                // Daily Limit Slider
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(WarmCardSubtle)
+                        .border(1.dp, GlassStrokeSoft, RoundedCornerShape(20.dp))
+                        .padding(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Daily reel budget",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextWarmWhite
+                        )
+                        Text(
+                            text = "$dailyGoal reels",
+                            style = ScrolyTextStyles.tabularNumberMedium,
+                            color = GoldPrimary
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ScrolySlider(
+                        value = dailyGoal.toFloat(),
+                        onValueChange = {
+                            coroutineScope.launch {
+                                repository.preferencesManager.setDailyGoal(it.toInt())
+                            }
+                        },
+                        valueRange = 50f..2000f,
+                        steps = 38
+                    )
+                }
+
+                // Protection Toggle Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(WarmCardSubtle)
+                        .border(1.dp, GlassStrokeSoft, RoundedCornerShape(20.dp))
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-lock apps at limit",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextWarmWhite
+                        )
+                        Text(
+                            text = "Blocks IG Reels, YT Shorts & FB Reels",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextWarmGrey
+                        )
+                    }
+                    ScrolySwitch(
+                        checked = dailyProtectionEnabled,
+                        onCheckedChange = { checked ->
+                            coroutineScope.launch {
+                                repository.preferencesManager.setDailyProtectionEnabled(checked)
+                            }
+                        },
+                        modifier = Modifier.testTag("dashboard_daily_protection_switch")
+                    )
+                }
+
+                ScrolyPrimaryButton(
+                    text = if (dailyProtectionEnabled) "Keep shield locked" else "Lock now",
+                    icon = Icons.Rounded.Lock,
+                    onClick = {
+                        coroutineScope.launch {
+                            if (!dailyProtectionEnabled) {
+                                repository.preferencesManager.setDailyProtectionEnabled(true)
+                            }
+                            showLockSheet = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    // Profile Setup Dialog
     if (showProfileDialog) {
         var tempName by remember { mutableStateOf(userName) }
         var tempAvatar by remember { mutableStateOf(userAvatarUri) }
-        val avatars = listOf("🛡️", "🦅", "🐼", "🦊", "🦁", "🦉", "🌸", "💪", "⚡", "🧠")
+        val avatars = listOf("🧠", "🔥", "👑", "🛡️", "🦅", "🦊", "🦁", "🦉", "⚡", "😴")
 
         AlertDialog(
             onDismissRequest = { showProfileDialog = false },
-            containerColor = MaterialTheme.colorScheme.surface,
+            containerColor = WarmCardSurface,
             shape = RoundedCornerShape(28.dp),
             title = {
                 Text(
-                    text = "Customize Profile",
+                    text = "Customize profile",
                     style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = TextWarmWhite
                 )
             },
             text = {
@@ -589,26 +814,26 @@ fun DashboardScreen(
                     OutlinedTextField(
                         value = tempName,
                         onValueChange = { tempName = it },
-                        label = { Text("Your Name") },
+                        label = { Text("Your name") },
                         singleLine = true,
                         shape = RoundedCornerShape(16.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = ScrolyTheme.colors.cardBorder,
-                            focusedLabelColor = MaterialTheme.colorScheme.primary,
-                            unfocusedLabelColor = ScrolyTheme.colors.textSecondary,
-                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            focusedContainerColor = ScrolyTheme.colors.cardElevated,
-                            unfocusedContainerColor = ScrolyTheme.colors.cardElevated
+                            focusedBorderColor = GoldPrimary,
+                            unfocusedBorderColor = GlassStrokeMedium,
+                            focusedLabelColor = GoldPrimary,
+                            unfocusedLabelColor = TextWarmGrey,
+                            focusedTextColor = TextWarmWhite,
+                            unfocusedTextColor = TextWarmWhite,
+                            focusedContainerColor = WarmCardSubtle,
+                            unfocusedContainerColor = WarmCardSubtle
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
 
                     Text(
-                        text = "Choose Avatar Accent Emoji",
+                        text = "Pick your vibe emoji",
                         style = MaterialTheme.typography.labelLarge,
-                        color = ScrolyTheme.colors.textSecondary
+                        color = TextSecondaryWarm
                     )
 
                     Row(
@@ -624,12 +849,12 @@ fun DashboardScreen(
                                     .size(48.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
-                                        else ScrolyTheme.colors.cardElevated
+                                        if (isSelected) GoldPrimary.copy(alpha = 0.22f)
+                                        else WarmCardSubtle
                                     )
                                     .border(
                                         width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) MaterialTheme.colorScheme.primary else ScrolyTheme.colors.cardBorder,
+                                        color = if (isSelected) GoldPrimary else GlassStrokeSoft,
                                         shape = CircleShape
                                     )
                                     .clickable { tempAvatar = emoji },
@@ -659,296 +884,13 @@ fun DashboardScreen(
                     Text(
                         "Cancel",
                         style = MaterialTheme.typography.labelLarge,
-                        color = ScrolyTheme.colors.textSecondary
+                        color = TextWarmGrey
                     )
                 }
             }
         )
     }
 }
-
-@Composable
-fun HeroProgressCard(todayCount: Int, dailyGoal: Int) {
-    val rawRatio = if (dailyGoal > 0) todayCount.toFloat() / dailyGoal.toFloat() else 0f
-    val clampedProgress = rawRatio.coerceIn(0f, 1f)
-    val animatedProgress by animateFloatAsState(
-        targetValue = clampedProgress,
-        animationSpec = tween(durationMillis = 900, easing = EaseInOutSine),
-        label = "hero_progress"
-    )
-
-    // Dynamic BrainPal-inspired vitality state based on scroll consumption
-    val (statusLabel, statusSubtext, accentColor, secondaryGlow) = when {
-        rawRatio >= 1.0f -> Quadruple(
-            "LIMIT REACHED",
-            "Time to take a mindful breather",
-            ScrolyTheme.colors.danger,
-            ScrolyTheme.colors.depleted
-        )
-        rawRatio >= 0.70f -> Quadruple(
-            "HIGH SCROLLING",
-            "Focus energy is running low",
-            ScrolyTheme.colors.warning,
-            MaterialTheme.colorScheme.primary
-        )
-        rawRatio >= 0.35f -> Quadruple(
-            "WARMING UP",
-            "Stay mindful of your pace",
-            MaterialTheme.colorScheme.primary,
-            ScrolyTheme.colors.coralGlow
-        )
-        else -> Quadruple(
-            "SHARP & FRESH",
-            "Mind is clear and protected",
-            MaterialTheme.colorScheme.primary,
-            MaterialTheme.colorScheme.secondary
-        )
-    }
-
-    val animatedAccent by animateColorAsState(
-        targetValue = accentColor,
-        animationSpec = tween(450),
-        label = "vitality_accent"
-    )
-    val animatedSecondary by animateColorAsState(
-        targetValue = secondaryGlow,
-        animationSpec = tween(450),
-        label = "vitality_secondary"
-    )
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(
-            width = 1.dp,
-            brush = Brush.linearGradient(
-                listOf(
-                    animatedAccent.copy(alpha = 0.48f),
-                    ScrolyTheme.colors.cardBorder,
-                    animatedSecondary.copy(alpha = 0.35f)
-                )
-            )
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .drawBehind {
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(animatedAccent.copy(alpha = 0.22f), Color.Transparent),
-                            center = Offset(size.width * 0.85f, size.height * 0.25f),
-                            radius = size.width * 0.65f
-                        )
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(animatedSecondary.copy(alpha = 0.14f), Color.Transparent),
-                            center = Offset(size.width * 0.15f, size.height * 0.90f),
-                            radius = size.width * 0.55f
-                        )
-                    )
-                }
-                .padding(22.dp)
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "TODAY'S TOTAL SCROLLS",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ScrolyTheme.colors.textSecondary,
-                        letterSpacing = 1.2.sp
-                    )
-                    ScrolyStatusPill(
-                        text = statusLabel,
-                        color = animatedAccent,
-                        showPulseDot = true
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text(
-                                text = "$todayCount",
-                                style = MaterialTheme.typography.displayLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "/ $dailyGoal",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = ScrolyTheme.colors.textSecondary,
-                                modifier = Modifier.padding(bottom = 10.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = statusSubtext,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = ScrolyTheme.colors.textSecondary
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    // Dynamic Brain-Vitality / Focus Orb Visualizer
-                    FocusVitalityOrb(
-                        progress = animatedProgress,
-                        accentColor = animatedAccent,
-                        secondaryColor = animatedSecondary,
-                        isOverloaded = rawRatio >= 1.0f
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(20.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Daily Quota Used",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ScrolyTheme.colors.textMuted
-                    )
-                    Text(
-                        text = "${(rawRatio * 100).toInt().coerceAtMost(999)}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = animatedAccent
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Glowing Coral-Pink Gradient Progress Bar
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(10.dp)
-                        .clip(CircleShape)
-                        .background(ScrolyTheme.colors.cardBright)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(animatedProgress.coerceAtLeast(if (todayCount > 0) 0.03f else 0f))
-                            .height(10.dp)
-                            .clip(CircleShape)
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(animatedAccent, animatedSecondary)
-                                )
-                            )
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FocusVitalityOrb(
-    progress: Float,
-    accentColor: Color,
-    secondaryColor: Color,
-    isOverloaded: Boolean
-) {
-    val infiniteTransition = rememberInfiniteTransition(label = "vitality_orb")
-    val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1800, easing = EaseInOutSine),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "orb_pulse"
-    )
-    val trackColor = ScrolyTheme.colors.cardBright
-
-    Box(
-        modifier = Modifier.size(92.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val strokePx = 7.dp.toPx()
-            val inset = strokePx / 2f + 3.dp.toPx()
-            val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
-            val center = Offset(size.width / 2f, size.height / 2f)
-
-            // Ambient breathing inner glow
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(accentColor.copy(alpha = 0.28f), Color.Transparent),
-                    center = center,
-                    radius = (size.minDimension / 2f) * pulse
-                )
-            )
-
-            // Outer track ring
-            drawArc(
-                color = trackColor,
-                startAngle = -90f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = Offset(inset, inset),
-                size = arcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round)
-            )
-
-            // Active progress sweep ring
-            drawArc(
-                brush = Brush.sweepGradient(
-                    colors = listOf(accentColor, secondaryColor, accentColor)
-                ),
-                startAngle = -90f,
-                sweepAngle = (progress * 360f).coerceAtLeast(10f),
-                useCenter = false,
-                topLeft = Offset(inset, inset),
-                size = arcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round)
-            )
-
-            // Center stylized focus-wave pulse mark
-            val waveWidth = size.width * 0.40f
-            val startX = center.x - waveWidth / 2f
-            val waveY = center.y
-            val amp = if (isOverloaded) 3.dp.toPx() else 10.dp.toPx() * (1f - progress * 0.45f)
-            val wavePath = Path().apply {
-                moveTo(startX, waveY)
-                lineTo(startX + waveWidth * 0.22f, waveY)
-                lineTo(startX + waveWidth * 0.36f, waveY - amp)
-                lineTo(startX + waveWidth * 0.56f, waveY + amp * 0.85f)
-                lineTo(startX + waveWidth * 0.74f, waveY - amp * 0.45f)
-                lineTo(startX + waveWidth, waveY)
-            }
-            drawPath(
-                path = wavePath,
-                color = accentColor,
-                style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
-            )
-        }
-    }
-}
-
-private data class Quadruple<A, B, C, D>(
-    val first: A,
-    val second: B,
-    val third: C,
-    val fourth: D
-)
 
 @Composable
 fun PlatformMiniCard(
@@ -961,49 +903,35 @@ fun PlatformMiniCard(
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, brandColor.copy(alpha = 0.28f)),
+        colors = CardDefaults.cardColors(containerColor = WarmCardSurface),
+        border = BorderStroke(1.dp, GlassStrokeSoft),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .drawBehind {
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(brandColor.copy(alpha = 0.14f), Color.Transparent),
-                            center = Offset(size.width * 0.5f, 0f),
-                            radius = size.width * 0.9f
-                        )
-                    )
-                }
                 .padding(vertical = 16.dp, horizontal = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             ScrolyIconBadge(
                 icon = icon,
                 tint = brandColor,
-                contentDescription = "$name logo",
+                contentDescription = "$name icon",
                 size = 38.dp,
                 iconSize = 19.dp,
                 cornerRadius = 13.dp
             )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
+            Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = name.uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                color = ScrolyTheme.colors.textSecondary,
-                letterSpacing = 0.9.sp
+                text = name,
+                style = MaterialTheme.typography.labelMedium,
+                color = TextWarmGrey
             )
-
             Spacer(modifier = Modifier.height(4.dp))
-
             Text(
                 text = "$count",
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface
+                style = ScrolyTextStyles.tabularNumberLarge.copy(fontSize = 24.sp),
+                color = TextPureWhite
             )
         }
     }
@@ -1021,8 +949,8 @@ fun MetricCardPolish(
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, ScrolyTheme.colors.cardBorder),
+        colors = CardDefaults.cardColors(containerColor = WarmCardSurface),
+        border = BorderStroke(1.dp, GlassStrokeSoft),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -1032,16 +960,14 @@ fun MetricCardPolish(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = title.uppercase(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ScrolyTheme.colors.textSecondary,
+                    text = title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextWarmGrey,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-
                 Spacer(modifier = Modifier.width(6.dp))
-
                 ScrolyIconBadge(
                     icon = icon,
                     tint = color,
@@ -1051,22 +977,22 @@ fun MetricCardPolish(
                 )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             Text(
                 text = value,
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface,
+                style = ScrolyTextStyles.tabularNumberLarge.copy(fontSize = 24.sp),
+                color = TextPureWhite,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
 
-            Spacer(modifier = Modifier.height(3.dp))
+            Spacer(modifier = Modifier.height(2.dp))
 
             Text(
                 text = subtext,
                 style = MaterialTheme.typography.bodySmall,
-                color = ScrolyTheme.colors.textMuted,
+                color = TextWarmGrey,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -1083,290 +1009,157 @@ fun DistributionChartPolish(todayScroll: DailyScroll) {
     val ytRatio = if (hasData) todayScroll.youtube.toFloat() / total.toFloat() else 0f
     val fbRatio = if (hasData) todayScroll.facebook.toFloat() / total.toFloat() else 0f
 
-    ScrolyCard(
-        contentPadding = PaddingValues(18.dp)
-    ) {
+    ScrolyCard(contentPadding = PaddingValues(18.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "PLATFORM DISTRIBUTION",
-                style = MaterialTheme.typography.labelSmall,
-                color = ScrolyTheme.colors.textSecondary,
-                letterSpacing = 1.1.sp
+                text = "Scroll breakdown",
+                style = MaterialTheme.typography.titleMedium,
+                color = TextWarmWhite
             )
             Text(
-                text = if (hasData) "$total swipes" else "Idle",
+                text = if (hasData) "$total reels" else "Zero today 🔥",
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary
+                color = GoldPrimary
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         if (!hasData) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(ScrolyTheme.colors.cardElevated)
-                    .padding(vertical = 18.dp, horizontal = 12.dp),
+                    .background(WarmCardSubtle)
+                    .padding(vertical = 16.dp, horizontal = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "No scroll events tracked today. Your mind is fresh!",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = ScrolyTheme.colors.textMuted,
+                    text = "Clean slate so far — your brain is thriving 🧠✨",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondaryWarm,
                     textAlign = TextAlign.Center
                 )
             }
         } else {
-            Box(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(14.dp)
+                    .height(12.dp)
                     .clip(CircleShape)
-                    .background(ScrolyTheme.colors.cardBright)
+                    .background(WarmCardSubtle)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    if (igRatio > 0) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .weight(igRatio)
-                                .clip(CircleShape)
-                                .background(InstagramColor)
-                        )
-                    }
-                    if (ytRatio > 0) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .weight(ytRatio)
-                                .clip(CircleShape)
-                                .background(YoutubeColor)
-                        )
-                    }
-                    if (fbRatio > 0) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .weight(fbRatio)
-                                .clip(CircleShape)
-                                .background(FacebookColor)
-                        )
-                    }
+                if (igRatio > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(igRatio)
+                            .fillMaxHeight()
+                            .background(InstagramColor)
+                    )
+                }
+                if (ytRatio > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(ytRatio)
+                            .fillMaxHeight()
+                            .background(YoutubeColor)
+                    )
+                }
+                if (fbRatio > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(fbRatio)
+                            .fillMaxHeight()
+                            .background(FacebookColor)
+                    )
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                LegendItemPolish("Instagram", "${(igRatio * 100).toInt()}%", InstagramColor)
-                LegendItemPolish("YouTube", "${(ytRatio * 100).toInt()}%", YoutubeColor)
-                LegendItemPolish("Facebook", "${(fbRatio * 100).toInt()}%", FacebookColor)
+                DistributionLegendChip("Insta", "${(igRatio * 100).toInt()}%", InstagramColor)
+                DistributionLegendChip("YT", "${(ytRatio * 100).toInt()}%", YoutubeColor)
+                DistributionLegendChip("FB", "${(fbRatio * 100).toInt()}%", FacebookColor)
             }
         }
     }
 }
 
 @Composable
-fun LegendItemPolish(name: String, percentage: String, color: Color) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun DistributionLegendChip(label: String, percent: String, color: Color) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
         Box(
             modifier = Modifier
                 .size(8.dp)
                 .clip(CircleShape)
                 .background(color)
         )
-        Spacer(modifier = Modifier.width(6.dp))
-        Column {
-            Text(
-                text = name,
-                style = MaterialTheme.typography.bodySmall,
-                color = ScrolyTheme.colors.textMuted
-            )
-            Text(
-                text = percentage,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-    }
-}
-
-@Composable
-fun AccessibilityProtectionBanner(repository: ScrollRepository) {
-    val coroutineScope = rememberCoroutineScope()
-    val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = true)
-
-    ScrolyCard(
-        modifier = Modifier.clickable {
-            coroutineScope.launch {
-                repository.preferencesManager.setDailyProtectionEnabled(!dailyProtectionEnabled)
-            }
-        },
-        containerColor = if (dailyProtectionEnabled) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        borderColor = if (dailyProtectionEnabled) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-        } else {
-            ScrolyTheme.colors.cardBorder
-        },
-        cornerRadius = 22.dp,
-        contentPadding = PaddingValues(16.dp)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            ScrolyIconBadge(
-                icon = Icons.Rounded.Shield,
-                tint = if (dailyProtectionEnabled) MaterialTheme.colorScheme.primary else ScrolyTheme.colors.textMuted,
-                size = 46.dp,
-                iconSize = 24.dp,
-                cornerRadius = 15.dp
-            )
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (dailyProtectionEnabled) "Daily Protection Active" else "Daily Protection Disabled",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = if (dailyProtectionEnabled) "Accessibility service is monitoring habits." else "Tap to reactivate shield protection.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ScrolyTheme.colors.textSecondary
-                )
-            }
-
-            ScrolySwitch(
-                checked = dailyProtectionEnabled,
-                onCheckedChange = { checked ->
-                    coroutineScope.launch {
-                        repository.preferencesManager.setDailyProtectionEnabled(checked)
-                    }
-                }
-            )
-        }
+        Text(
+            text = "$label $percent",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondaryWarm
+        )
     }
 }
 
 @Composable
 fun SkeletonLoader() {
-    val infiniteTransition = rememberInfiniteTransition(label = "shimmer")
-    val alpha by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.65f,
+    val infiniteTransition = rememberInfiniteTransition(label = "skeleton_shimmer")
+    val shimmerTranslate by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1000f,
         animationSpec = infiniteRepeatable(
-            animation = tween(850, easing = EaseInOutSine),
-            repeatMode = RepeatMode.Reverse
+            animation = tween(1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
         ),
-        label = "shimmer_alpha"
+        label = "shimmer_x"
     )
-
-    val shimmerColor = ScrolyTheme.colors.cardBright.copy(alpha = alpha)
+    val shimmerBrush = Brush.linearGradient(
+        colors = listOf(WarmCardSurface, WarmCardElevated, WarmCardSurface),
+        start = Offset(shimmerTranslate - 300f, 0f),
+        end = Offset(shimmerTranslate, 200f)
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .background(WarmObsidianBg)
+            .padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Box(
-                    modifier = Modifier
-                        .size(width = 86.dp, height = 12.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = alpha * 0.45f))
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Box(
-                    modifier = Modifier
-                        .size(width = 140.dp, height = 24.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(shimmerColor)
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(shimmerColor)
-            )
-        }
-
-        Spacer(modifier = Modifier.height(22.dp))
-
+        Spacer(modifier = Modifier.height(20.dp))
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(196.dp)
-                .clip(RoundedCornerShape(28.dp))
-                .background(MaterialTheme.colorScheme.surface)
-                .border(1.dp, ScrolyTheme.colors.cardBorder, RoundedCornerShape(28.dp))
-                .padding(22.dp)
-        ) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.SpaceBetween
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 140.dp, height = 14.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(shimmerColor)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(width = 120.dp, height = 52.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(shimmerColor)
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(10.dp)
-                        .clip(CircleShape)
-                        .background(shimmerColor)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(18.dp))
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(136.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(MaterialTheme.colorScheme.surface)
-                .border(1.dp, ScrolyTheme.colors.cardBorder, RoundedCornerShape(24.dp))
+                .size(190.dp)
+                .clip(CircleShape)
+                .background(shimmerBrush)
         )
-
-        Spacer(modifier = Modifier.height(22.dp))
-
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp)
+                .clip(CircleShape)
+                .background(shimmerBrush)
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(92.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(shimmerBrush)
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1375,23 +1168,22 @@ fun SkeletonLoader() {
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(118.dp)
+                        .height(110.dp)
                         .clip(RoundedCornerShape(22.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .border(1.dp, ScrolyTheme.colors.cardBorder, RoundedCornerShape(22.dp))
+                        .background(shimmerBrush)
                 )
             }
         }
     }
 }
 
-fun getAchievementIconAndColor(id: String): Pair<ImageVector, Color> {
-    return when (id) {
-        "first_100" -> Pair(Icons.Rounded.Star, CoralPrimary)
-        "under_100_today" -> Pair(Icons.Rounded.Shield, CyanSecondary)
-        "seven_day_streak" -> Pair(Icons.Rounded.EmojiEvents, AmberTertiary)
-        "weekend_discipline" -> Pair(Icons.Rounded.NaturePeople, EmeraldSuccess)
-        "early_morning_free" -> Pair(Icons.Rounded.LightMode, Color(0xFFFF8A4C))
-        else -> Pair(Icons.Rounded.Bolt, InstagramColor)
+fun getAchievementIconAndColor(badgeId: String): Pair<ImageVector, Color> {
+    return when {
+        badgeId.contains("streak", ignoreCase = true) -> Icons.Rounded.LocalFireDepartment to AmberGlow
+        badgeId.contains("goal", ignoreCase = true) || badgeId.contains("master", ignoreCase = true) -> Icons.Rounded.EmojiEvents to GoldPrimary
+        badgeId.contains("mindful", ignoreCase = true) || badgeId.contains("zen", ignoreCase = true) -> Icons.Rounded.NaturePeople to WinGreen
+        badgeId.contains("morning", ignoreCase = true) || badgeId.contains("early", ignoreCase = true) -> Icons.Rounded.LightMode to WarmCream
+        badgeId.contains("shield", ignoreCase = true) -> Icons.Rounded.Shield to InfoCyan
+        else -> Icons.Rounded.Star to GoldPrimary
     }
 }

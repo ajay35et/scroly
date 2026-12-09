@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/scroly_launcher_icon_1796815408730"
+        android:drawable="@drawable/img_brain_app_icon_1796817500322"
         android:gravity="center" />
 </layer-list>

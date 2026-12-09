@@ -4,8 +4,14 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -32,6 +39,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material3.AlertDialog
@@ -46,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,15 +62,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
-import com.example.ui.theme.CyanSecondary
+import com.example.ui.components.HomeWidgetPreviewPair
+import com.example.ui.theme.AmberGlow
+import com.example.ui.theme.DangerCrimson
+import com.example.ui.theme.DeepAmberBrown
+import com.example.ui.theme.GlassStrokeMedium
+import com.example.ui.theme.GlassStrokeSoft
+import com.example.ui.theme.GoldPrimary
+import com.example.ui.theme.InfoBlue
+import com.example.ui.theme.MoodScene
+import com.example.ui.theme.OnGoldDark
 import com.example.ui.theme.ScrolyCard
+import com.example.ui.theme.ScrolyDangerButton
 import com.example.ui.theme.ScrolyIconBadge
 import com.example.ui.theme.ScrolyOutlinedButton
 import com.example.ui.theme.ScrolyPrimaryButton
@@ -70,7 +93,16 @@ import com.example.ui.theme.ScrolySectionHeader
 import com.example.ui.theme.ScrolySlider
 import com.example.ui.theme.ScrolyStatusPill
 import com.example.ui.theme.ScrolySwitch
-import com.example.ui.theme.ScrolyTheme
+import com.example.ui.theme.TextPureWhite
+import com.example.ui.theme.TextSecondaryWarm
+import com.example.ui.theme.TextWarmGrey
+import com.example.ui.theme.TextWarmWhite
+import com.example.ui.theme.WarmCardSubtle
+import com.example.ui.theme.WarmCardSurface
+import com.example.ui.theme.WarmCream
+import com.example.ui.theme.WarmObsidianBg
+import com.example.ui.theme.WinGreen
+import com.example.ui.theme.WinGreenChipBg
 import com.example.utils.DebugLogManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -80,26 +112,112 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    repository: ScrollRepository
+    repository: ScrollRepository,
+    onOpenPaywall: () -> Unit = {}
+) {
+    var accountSubTab by remember { mutableIntStateOf(0) } // 0 = Settings, 1 = Trophies
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(WarmObsidianBg),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp)
+                .padding(horizontal = 20.dp)
+                .padding(top = 14.dp, bottom = 10.dp)
+        ) {
+            ScrolyScreenHeader(
+                eyebrow = "Profile, widgets & shield",
+                title = "Account",
+                trailing = {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(GoldPrimary)
+                            .testTag("account_pro_pill")
+                            .clickable { onOpenPaywall() }
+                            .padding(horizontal = 13.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "👑 Pro",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = OnGoldDark,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(CircleShape)
+                    .background(WarmCardSurface)
+                    .border(1.dp, GlassStrokeSoft, CircleShape)
+                    .padding(4.dp)
+            ) {
+                listOf("Preferences", "Trophies 🏆").forEachIndexed { idx, label ->
+                    val active = accountSubTab == idx
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(if (active) GoldPrimary else Color.Transparent)
+                            .clickable { accountSubTab = idx }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (active) OnGoldDark else TextWarmGrey,
+                            fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        AnimatedContent(
+            targetState = accountSubTab,
+            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+            label = "account_subtab",
+            modifier = Modifier.weight(1f)
+        ) { tab ->
+            if (tab == 0) {
+                AccountPreferencesContent(repository = repository, onOpenPaywall = onOpenPaywall)
+            } else {
+                AchievementsScreen(repository = repository, showTopHeader = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountPreferencesContent(
+    repository: ScrollRepository,
+    onOpenPaywall: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboardManager = LocalClipboardManager.current
     val scrollState = rememberScrollState()
 
-    // Preferences Flows (preserved 100%)
-    val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
-    val userAvatarUri by repository.preferencesManager.userAvatarUriFlow.collectAsState(initial = "")
+    val todayScroll by repository.getTodayScrollFlow().collectAsState(initial = DailyScroll(""))
+    val currentStreak by repository.preferencesManager.currentStreakFlow.collectAsState(initial = 0)
     val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
     val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = false)
     val notificationsEnabled by repository.preferencesManager.notificationsEnabledFlow.collectAsState(initial = true)
     val vibrationsEnabled by repository.preferencesManager.vibrationsEnabledFlow.collectAsState(initial = true)
-    val soundEnabled by repository.preferencesManager.soundEnabledFlow.collectAsState(initial = true)
-
     val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = 0.85f)
-    val overlaySize by repository.preferencesManager.overlaySizeFlow.collectAsState(initial = 2)
-    val overlayAutoHide by repository.preferencesManager.overlayAutoHideFlow.collectAsState(initial = false)
 
+    var widgetPreviewScene by remember { mutableStateOf(MoodScene.MORNING) }
     var importText by remember { mutableStateOf("") }
     var showImportDialog by remember { mutableStateOf(false) }
 
@@ -132,29 +250,31 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
             .verticalScroll(scrollState)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 600.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            Spacer(modifier = Modifier.height(6.dp))
-
-            ScrolyScreenHeader(
-                eyebrow = "Preferences & Shield",
-                title = "Settings"
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            // 1. Daily Limit Config
-            SettingsGroupHeader("Daily Scroll Limit")
-            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+            // Pro Upgrade Card
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color(0xFF3A2908), Color(0xFF292720))
+                        )
+                    )
+                    .border(1.dp, GoldPrimary.copy(alpha = 0.50f), RoundedCornerShape(24.dp))
+                    .testTag("account_pro_card")
+                    .clickable { onOpenPaywall() }
+                    .padding(18.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -162,493 +282,542 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Daily Limit target",
+                            text = "👑 Unlock Scroly Pro",
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = GoldPrimary
                         )
+                        Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = "Limit range up to 2000 scrolls",
+                            text = "Strict bedtime locks, friend battles & mood themes.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = ScrolyTheme.colors.textSecondary
+                            color = TextSecondaryWarm
                         )
                     }
+                    Spacer(modifier = Modifier.width(10.dp))
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
-                            .border(
-                                1.dp,
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .clip(CircleShape)
+                            .background(GoldPrimary)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
-                            text = "$dailyGoal swipes",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
+                            text = "Try free",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = OnGoldDark,
+                            fontWeight = FontWeight.ExtraBold
                         )
                     }
                 }
+            }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                ScrolySlider(
-                    value = dailyGoal.toFloat(),
-                    onValueChange = {
-                        scope.launch {
-                            repository.preferencesManager.setDailyGoal(it.toInt())
+            // Home-Screen Widget Preview (Small + Medium with scene gradients)
+            Column {
+                SettingsGroupHeader("Home-screen widgets")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MoodScene.entries.forEach { scene ->
+                        val selected = widgetPreviewScene == scene
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (selected) GoldPrimary else WarmCardSurface)
+                                .border(1.dp, if (selected) GoldPrimary else GlassStrokeSoft, CircleShape)
+                                .clickable { widgetPreviewScene = scene }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = scene.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) OnGoldDark else TextWarmGrey
+                            )
                         }
-                    },
-                    valueRange = 50f..2000f,
-                    steps = 38
-                )
-
-                HorizontalDivider(
-                    color = ScrolyTheme.colors.cardBorder,
-                    modifier = Modifier.padding(vertical = 12.dp)
-                )
-
-                SettingsSwitchRow(
-                    title = "Daily Protection Active",
-                    subtitle = "Instantly block and lock apps once your daily limit is reached.",
-                    checked = dailyProtectionEnabled,
-                    onCheckedChange = {
-                        scope.launch {
-                            repository.preferencesManager.setDailyProtectionEnabled(it)
-                        }
-                    },
-                    icon = Icons.Rounded.Shield,
-                    paddingValues = PaddingValues(0.dp)
+                    }
+                }
+                HomeWidgetPreviewPair(
+                    todayCount = todayScroll.total,
+                    dailyGoal = dailyGoal,
+                    streak = currentStreak,
+                    scene = widgetPreviewScene
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            // 1. Daily Limit Config
+            Column {
+                SettingsGroupHeader("Daily scroll limit")
+                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Daily limit target",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextWarmWhite
+                            )
+                            Text(
+                                text = "Budget range up to 2000 reels",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextWarmGrey
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(GoldPrimary.copy(alpha = 0.16f))
+                                .border(1.dp, GoldPrimary.copy(alpha = 0.4f), CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "$dailyGoal reels",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = GoldPrimary
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    ScrolySlider(
+                        value = dailyGoal.toFloat(),
+                        onValueChange = {
+                            scope.launch { repository.preferencesManager.setDailyGoal(it.toInt()) }
+                        },
+                        valueRange = 50f..2000f,
+                        steps = 38
+                    )
+
+                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 12.dp))
+
+                    SettingsSwitchRow(
+                        title = "Daily protection active",
+                        subtitle = "Instantly block and lock apps once your daily limit is reached.",
+                        checked = dailyProtectionEnabled,
+                        onCheckedChange = {
+                            scope.launch { repository.preferencesManager.setDailyProtectionEnabled(it) }
+                        },
+                        icon = Icons.Rounded.Shield,
+                        paddingValues = PaddingValues(0.dp)
+                    )
+                }
+            }
 
             // 2. Notifications Config
-            SettingsGroupHeader("Notifications")
-            ScrolyCard(contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp)) {
-                SettingsSwitchRow(
-                    title = "Motivational Reminders",
-                    subtitle = "Get random, inspiring warnings to quit scrolling every hour of active use.",
-                    checked = notificationsEnabled,
-                    onCheckedChange = {
-                        scope.launch { repository.preferencesManager.setNotificationsEnabled(it) }
-                    },
-                    icon = Icons.Rounded.NotificationsActive,
-                    paddingValues = PaddingValues(vertical = 12.dp)
-                )
+            Column {
+                SettingsGroupHeader("Notifications")
+                ScrolyCard(contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp)) {
+                    SettingsSwitchRow(
+                        title = "Motivational reminders",
+                        subtitle = "Friendly nudges to quit scrolling during long sessions.",
+                        checked = notificationsEnabled,
+                        onCheckedChange = {
+                            scope.launch { repository.preferencesManager.setNotificationsEnabled(it) }
+                        },
+                        icon = Icons.Rounded.NotificationsActive,
+                        paddingValues = PaddingValues(vertical = 12.dp)
+                    )
 
-                HorizontalDivider(color = ScrolyTheme.colors.cardBorder)
+                    HorizontalDivider(color = GlassStrokeSoft)
 
-                SettingsSwitchRow(
-                    title = "Haptic Vibration feedback",
-                    subtitle = "Vibrate phone briefly during warnings and goal updates.",
-                    checked = vibrationsEnabled,
-                    onCheckedChange = {
-                        scope.launch { repository.preferencesManager.setVibrationsEnabled(it) }
-                    },
-                    icon = Icons.Rounded.Vibration,
-                    paddingValues = PaddingValues(vertical = 12.dp)
-                )
+                    SettingsSwitchRow(
+                        title = "Haptic vibration feedback",
+                        subtitle = "Subtle buzz during warnings and goal updates.",
+                        checked = vibrationsEnabled,
+                        onCheckedChange = {
+                            scope.launch { repository.preferencesManager.setVibrationsEnabled(it) }
+                        },
+                        icon = Icons.Rounded.Vibration,
+                        paddingValues = PaddingValues(vertical = 12.dp)
+                    )
+                }
             }
-
-            Spacer(modifier = Modifier.height(22.dp))
 
             // 3. Overlay Customization
-            SettingsGroupHeader("Overlay Interface")
-            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Widget Transparency",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "${(overlayTransparency * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                ScrolySlider(
-                    value = overlayTransparency,
-                    onValueChange = {
-                        scope.launch {
-                            repository.preferencesManager.setOverlayTransparency(it)
-                        }
-                    },
-                    valueRange = 0.2f..1.0f
-                )
-            }
-
-            Spacer(modifier = Modifier.height(22.dp))
-
-            // 4. Backups, Export and Restore
-            SettingsGroupHeader("Data Backups")
-            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                Text(
-                    text = "Manage your discipline logs. Export configurations to backup and sync devices.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ScrolyTheme.colors.textSecondary
-                )
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    ScrolyPrimaryButton(
-                        text = "Export JSON",
-                        icon = Icons.Rounded.CloudDownload,
-                        onClick = {
-                            scope.launch {
-                                val json = repository.exportToJson()
-                                clipboardManager.setText(AnnotatedString(json))
-                                Toast.makeText(context, "Data JSON copied to clipboard!", Toast.LENGTH_LONG).show()
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("export_json_button")
-                    )
-
-                    ScrolyPrimaryButton(
-                        text = "Export CSV",
-                        icon = Icons.Rounded.TableChart,
-                        containerColor = CyanSecondary,
-                        onClick = {
-                            scope.launch {
-                                val csv = repository.exportToCsv()
-                                clipboardManager.setText(AnnotatedString(csv))
-                                Toast.makeText(context, "Data CSV copied to clipboard!", Toast.LENGTH_LONG).show()
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("export_csv_button")
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                ScrolyOutlinedButton(
-                    text = "Import Backup JSON",
-                    icon = Icons.Rounded.CloudUpload,
-                    onClick = { showImportDialog = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("import_backup_button")
-                )
-            }
-
-            Spacer(modifier = Modifier.height(22.dp))
-
-            // 5. System Diagnostics & Force Restart
-            SettingsGroupHeader("System Diagnostics")
-            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                Text(
-                    text = "Engine Diagnostics",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Verify real-time system status. If tracking stops, crashes, or background processes are paused by your device, use the buttons below to force-restart the monitoring system. Counts will safely resume from where they left off.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ScrolyTheme.colors.textSecondary
-                )
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Live status rows in nested elevated panel
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(ScrolyTheme.colors.cardElevated)
-                        .border(1.dp, ScrolyTheme.colors.cardBorder, RoundedCornerShape(16.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
+            Column {
+                SettingsGroupHeader("Floating overlay")
+                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Tracking Service",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
+                            text = "Overlay transparency",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextWarmWhite
                         )
-                        ScrolyStatusPill(
-                            text = if (isAccessibilityActive) "ACTIVE" else "INACTIVE",
-                            color = if (isAccessibilityActive) ScrolyTheme.colors.success else ScrolyTheme.colors.danger,
-                            showPulseDot = isAccessibilityActive
+                        Text(
+                            text = "${(overlayTransparency * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = GoldPrimary
                         )
                     }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    ScrolySlider(
+                        value = overlayTransparency,
+                        onValueChange = {
+                            scope.launch { repository.preferencesManager.setOverlayTransparency(it) }
+                        },
+                        valueRange = 0.2f..1.0f
+                    )
+                }
+            }
 
-                    HorizontalDivider(color = ScrolyTheme.colors.cardBorder)
+            // 4. Data Backups
+            Column {
+                SettingsGroupHeader("Data backups")
+                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                    Text(
+                        text = "Nothing leaves your phone unless you export it yourself.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextWarmGrey
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = "Overlay Permission",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        ScrolyStatusPill(
-                            text = if (isOverlayActive) "GRANTED" else "NOT GRANTED",
-                            color = if (isOverlayActive) ScrolyTheme.colors.success else ScrolyTheme.colors.danger
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                ScrolyPrimaryButton(
-                    text = "Quick Service Restart",
-                    icon = Icons.Rounded.Autorenew,
-                    onClick = {
-                        try {
-                            val intent = Intent(context, com.example.service.ScrollForegroundService::class.java)
-                            context.stopService(intent)
-                            scope.launch {
-                                delay(300)
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    context.startForegroundService(intent)
-                                } else {
-                                    context.startService(intent)
+                        ScrolyPrimaryButton(
+                            text = "Export JSON",
+                            icon = Icons.Rounded.CloudDownload,
+                            onClick = {
+                                scope.launch {
+                                    val json = repository.exportToJson()
+                                    clipboardManager.setText(AnnotatedString(json))
+                                    Toast.makeText(context, "Data JSON copied to clipboard!", Toast.LENGTH_LONG).show()
                                 }
-                                Toast.makeText(context, "Monitoring service restarted! Counts preserved.", Toast.LENGTH_SHORT).show()
-                            }
-                        } catch (_: Exception) {
-                            Toast.makeText(context, "Quick restart initiated.", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("export_json_button")
+                        )
+
+                        ScrolyOutlinedButton(
+                            text = "Export CSV",
+                            icon = Icons.Rounded.TableChart,
+                            accentColor = InfoBlue,
+                            onClick = {
+                                scope.launch {
+                                    val csv = repository.exportToCsv()
+                                    clipboardManager.setText(AnnotatedString(csv))
+                                    Toast.makeText(context, "Data CSV copied to clipboard!", Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("export_csv_button")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    ScrolyOutlinedButton(
+                        text = "Import backup JSON",
+                        icon = Icons.Rounded.CloudUpload,
+                        onClick = { showImportDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("import_backup_button")
+                    )
+                }
+            }
+
+            // 5. System Diagnostics & Debug TreeDumps (100% preserved)
+            Column {
+                SettingsGroupHeader("System diagnostics")
+                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                    Text(
+                        text = "Engine diagnostics",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextWarmWhite
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Verify live tracking status or force-restart the monitoring service. Counts stay safe.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextWarmGrey
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(WarmCardSubtle)
+                            .border(1.dp, GlassStrokeSoft, RoundedCornerShape(16.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Tracking service",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextWarmWhite
+                            )
+                            ScrolyStatusPill(
+                                text = if (isAccessibilityActive) "Active" else "Inactive",
+                                color = if (isAccessibilityActive) WinGreen else DangerCrimson,
+                                backgroundColor = if (isAccessibilityActive) WinGreenChipBg else DangerCrimson.copy(alpha = 0.2f),
+                                showPulseDot = isAccessibilityActive
+                            )
                         }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("quick_service_restart_button")
-                )
 
-                Spacer(modifier = Modifier.height(10.dp))
+                        HorizontalDivider(color = GlassStrokeSoft)
 
-                ScrolyOutlinedButton(
-                    text = "Hard Reset Permission (OFF/ON)",
-                    icon = Icons.Rounded.Settings,
-                    onClick = {
-                        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                        context.startActivity(intent)
-                        Toast.makeText(context, "Please toggle Scroly service OFF then ON to hard reset.", Toast.LENGTH_LONG).show()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("hard_reset_permission_button")
-                )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Overlay permission",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextWarmWhite
+                            )
+                            ScrolyStatusPill(
+                                text = if (isOverlayActive) "Granted" else "Not granted",
+                                color = if (isOverlayActive) WinGreen else DangerCrimson,
+                                backgroundColor = if (isOverlayActive) WinGreenChipBg else DangerCrimson.copy(alpha = 0.2f)
+                            )
+                        }
+                    }
 
-                HorizontalDivider(
-                    color = ScrolyTheme.colors.cardBorder,
-                    modifier = Modifier.padding(vertical = 16.dp)
-                )
+                    Spacer(modifier = Modifier.height(14.dp))
 
-                SettingsSwitchRow(
-                    title = "TreeDump Debug (IG, YT & FB)",
-                    subtitle = "Log accessibility tree and layout fingerprints to Logcat and debug/treedump.txt.",
-                    checked = treeDumpEnabled,
-                    onCheckedChange = { enabled ->
-                        com.example.service.ScrollAccessibilityService.setTreeDumpEnabled(enabled)
-                        Toast.makeText(
-                            context,
-                            if (enabled) "TreeDump ON: open IG Reels, YT Shorts, or FB Reels to log tree." else "TreeDump OFF.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    },
-                    icon = Icons.Rounded.BugReport,
-                    paddingValues = PaddingValues(0.dp)
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                val label = when {
-                    countdownRemainingSeconds != null && !countdownCommentsMode && !countdownFacebookMode && countdownRemainingSeconds!! > 0 ->
-                        "Dumping IG / YT tree in ${countdownRemainingSeconds}s..."
-                    countdownRemainingSeconds == 0 && !countdownCommentsMode && !countdownFacebookMode ->
-                        "Capturing IG / YT tree dumps..."
-                    else -> "Dump IG / YT Shorts tree in 10s"
-                }
-                ScrolyOutlinedButton(
-                    text = label,
-                    icon = Icons.Rounded.BugReport,
-                    onClick = {
-                        val started = com.example.service.ScrollAccessibilityService.startCountdownTreeDump(
-                            commentsOpen = false
-                        )
-                        Toast.makeText(
-                            context,
-                            if (started) {
-                                "Open IG Reels or YT Shorts now, dump in 10s"
-                            } else {
-                                "Accessibility service is not active. Enable Scroly first."
-                            },
-                            Toast.LENGTH_LONG
-                        ).show()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("countdown_tree_dump_button")
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                val commentsLabel = when {
-                    countdownRemainingSeconds != null && countdownCommentsMode && !countdownFacebookMode && countdownRemainingSeconds!! > 0 ->
-                        "Dumping comments tree in ${countdownRemainingSeconds}s..."
-                    countdownRemainingSeconds == 0 && countdownCommentsMode && !countdownFacebookMode ->
-                        "Capturing comments tree dumps..."
-                    else -> "Dump tree in 10s (comments open)"
-                }
-                ScrolyOutlinedButton(
-                    text = commentsLabel,
-                    icon = Icons.Rounded.Forum,
-                    onClick = {
-                        val started = com.example.service.ScrollAccessibilityService.startCountdownTreeDump(
-                            commentsOpen = true
-                        )
-                        Toast.makeText(
-                            context,
-                            if (started) {
-                                "Open IG Reels or YT Shorts with comments open now, dump in 10s"
-                            } else {
-                                "Accessibility service is not active. Enable Scroly first."
-                            },
-                            Toast.LENGTH_LONG
-                        ).show()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("countdown_tree_dump_comments_button")
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                val fbDumpLabel = when {
-                    countdownRemainingSeconds != null && countdownFacebookMode && countdownRemainingSeconds!! > 0 ->
-                        "Dumping Facebook tree in ${countdownRemainingSeconds}s..."
-                    countdownRemainingSeconds == 0 && countdownFacebookMode ->
-                        "Capturing Facebook tree dumps..."
-                    else -> "Dump Facebook node tree"
-                }
-                ScrolyOutlinedButton(
-                    text = fbDumpLabel,
-                    icon = Icons.Rounded.BugReport,
-                    accentColor = CyanSecondary,
-                    onClick = {
-                        val started = com.example.service.ScrollAccessibilityService.startFacebookCountdownTreeDump()
-                        Toast.makeText(
-                            context,
-                            if (started) {
-                                "Open Facebook Reels now, dump in 10s"
-                            } else {
-                                "Accessibility service is not active. Enable Scroly first."
-                            },
-                            Toast.LENGTH_LONG
-                        ).show()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dump_facebook_tree_button")
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Text(
-                    text = "Logs: treedump.txt (${DebugLogManager.formatSize(treeDumpSizeBytes)}) • reelcount.txt (${DebugLogManager.formatSize(reelCountSizeBytes)})",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ScrolyTheme.colors.textMuted,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("debug_log_sizes_text")
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                ScrolyPrimaryButton(
-                    text = "Share debug logs",
-                    icon = Icons.Rounded.Share,
-                    onClick = {
-                        scope.launch {
-                            val chooserIntent = withContext(Dispatchers.IO) {
-                                DebugLogManager.createShareLogsIntent(context)
+                    ScrolyPrimaryButton(
+                        text = "Quick service restart",
+                        icon = Icons.Rounded.Autorenew,
+                        onClick = {
+                            try {
+                                val intent = Intent(context, com.example.service.ScrollForegroundService::class.java)
+                                context.stopService(intent)
+                                scope.launch {
+                                    delay(300)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        context.startForegroundService(intent)
+                                    } else {
+                                        context.startService(intent)
+                                    }
+                                    Toast.makeText(context, "Monitoring service restarted! Counts preserved.", Toast.LENGTH_SHORT).show()
+                                }
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Quick restart initiated.", Toast.LENGTH_SHORT).show()
                             }
-                            if (chooserIntent == null) {
-                                Toast.makeText(
-                                    context,
-                                    "No debug logs to share yet. Open IG Reels, YT Shorts, or FB Reels first.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } else {
-                                try {
-                                    context.startActivity(chooserIntent)
-                                } catch (e: Exception) {
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("quick_service_restart_button")
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    ScrolyOutlinedButton(
+                        text = "Hard reset permission (OFF/ON)",
+                        icon = Icons.Rounded.Settings,
+                        onClick = {
+                            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                            context.startActivity(intent)
+                            Toast.makeText(context, "Please toggle Scroly service OFF then ON to hard reset.", Toast.LENGTH_LONG).show()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("hard_reset_permission_button")
+                    )
+
+                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 16.dp))
+
+                    SettingsSwitchRow(
+                        title = "TreeDump debug (IG, YT & FB)",
+                        subtitle = "Log accessibility tree and layout fingerprints to debug/treedump.txt.",
+                        checked = treeDumpEnabled,
+                        onCheckedChange = { enabled ->
+                            com.example.service.ScrollAccessibilityService.setTreeDumpEnabled(enabled)
+                            Toast.makeText(
+                                context,
+                                if (enabled) "TreeDump ON: open IG Reels, YT Shorts, or FB Reels to log tree." else "TreeDump OFF.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        icon = Icons.Rounded.BugReport,
+                        paddingValues = PaddingValues(0.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    val label = when {
+                        countdownRemainingSeconds != null && !countdownCommentsMode && !countdownFacebookMode && countdownRemainingSeconds!! > 0 ->
+                            "Dumping IG / YT tree in ${countdownRemainingSeconds}s..."
+                        countdownRemainingSeconds == 0 && !countdownCommentsMode && !countdownFacebookMode ->
+                            "Capturing IG / YT tree dumps..."
+                        else -> "Dump IG / YT Shorts tree in 10s"
+                    }
+                    ScrolyOutlinedButton(
+                        text = label,
+                        icon = Icons.Rounded.BugReport,
+                        onClick = {
+                            val started = com.example.service.ScrollAccessibilityService.startCountdownTreeDump(
+                                commentsOpen = false
+                            )
+                            Toast.makeText(
+                                context,
+                                if (started) "Open IG Reels or YT Shorts now, dump in 10s"
+                                else "Accessibility service is not active. Enable Scroly first.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("countdown_tree_dump_button")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    val commentsLabel = when {
+                        countdownRemainingSeconds != null && countdownCommentsMode && !countdownFacebookMode && countdownRemainingSeconds!! > 0 ->
+                            "Dumping comments tree in ${countdownRemainingSeconds}s..."
+                        countdownRemainingSeconds == 0 && countdownCommentsMode && !countdownFacebookMode ->
+                            "Capturing comments tree dumps..."
+                        else -> "Dump tree in 10s (comments open)"
+                    }
+                    ScrolyOutlinedButton(
+                        text = commentsLabel,
+                        icon = Icons.Rounded.Forum,
+                        onClick = {
+                            val started = com.example.service.ScrollAccessibilityService.startCountdownTreeDump(
+                                commentsOpen = true
+                            )
+                            Toast.makeText(
+                                context,
+                                if (started) "Open IG Reels or YT Shorts with comments open now, dump in 10s"
+                                else "Accessibility service is not active. Enable Scroly first.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("countdown_tree_dump_comments_button")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    val fbDumpLabel = when {
+                        countdownRemainingSeconds != null && countdownFacebookMode && countdownRemainingSeconds!! > 0 ->
+                            "Dumping Facebook tree in ${countdownRemainingSeconds}s..."
+                        countdownRemainingSeconds == 0 && countdownFacebookMode ->
+                            "Capturing Facebook tree dumps..."
+                        else -> "Dump Facebook node tree"
+                    }
+                    ScrolyOutlinedButton(
+                        text = fbDumpLabel,
+                        icon = Icons.Rounded.BugReport,
+                        accentColor = InfoBlue,
+                        onClick = {
+                            val started = com.example.service.ScrollAccessibilityService.startFacebookCountdownTreeDump()
+                            Toast.makeText(
+                                context,
+                                if (started) "Open Facebook Reels now, dump in 10s"
+                                else "Accessibility service is not active. Enable Scroly first.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dump_facebook_tree_button")
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = "Logs: treedump.txt (${DebugLogManager.formatSize(treeDumpSizeBytes)}) • reelcount.txt (${DebugLogManager.formatSize(reelCountSizeBytes)})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextWarmGrey,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("debug_log_sizes_text")
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    ScrolyPrimaryButton(
+                        text = "Share debug logs",
+                        icon = Icons.Rounded.Share,
+                        onClick = {
+                            scope.launch {
+                                val chooserIntent = withContext(Dispatchers.IO) {
+                                    DebugLogManager.createShareLogsIntent(context)
+                                }
+                                if (chooserIntent == null) {
                                     Toast.makeText(
                                         context,
-                                        "Unable to open share sheet: ${e.message}",
-                                        Toast.LENGTH_LONG
+                                        "No debug logs to share yet. Open IG Reels, YT Shorts, or FB Reels first.",
+                                        Toast.LENGTH_SHORT
                                     ).show()
+                                } else {
+                                    try {
+                                        context.startActivity(chooserIntent)
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            "Unable to open share sheet: ${e.message}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
                                 }
                             }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("share_debug_logs_button")
-                )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("share_debug_logs_button")
+                    )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
-                ScrolyOutlinedButton(
-                    text = "Clear debug logs",
-                    icon = Icons.Rounded.DeleteOutline,
-                    accentColor = MaterialTheme.colorScheme.error,
-                    onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                DebugLogManager.clearLogs(context)
+                    ScrolyDangerButton(
+                        text = "Clear debug logs",
+                        icon = Icons.Rounded.DeleteOutline,
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    DebugLogManager.clearLogs(context)
+                                }
+                                treeDumpSizeBytes = 0L
+                                reelCountSizeBytes = 0L
+                                Toast.makeText(context, "Debug logs cleared.", Toast.LENGTH_SHORT).show()
                             }
-                            treeDumpSizeBytes = 0L
-                            reelCountSizeBytes = 0L
-                            Toast.makeText(context, "Debug logs cleared.", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("clear_debug_logs_button")
-                )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("clear_debug_logs_button")
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(26.dp))
         }
     }
 
-    // Custom Import Dialog
     if (showImportDialog) {
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
-            containerColor = MaterialTheme.colorScheme.surface,
+            containerColor = WarmCardSurface,
             shape = RoundedCornerShape(28.dp),
             title = {
                 Text(
-                    text = "Import Backup JSON",
+                    text = "Import backup JSON",
                     style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = TextWarmWhite
                 )
             },
             text = {
@@ -656,7 +825,7 @@ fun SettingsScreen(
                     Text(
                         text = "Paste your previously exported Scroly backup JSON string here to merge logs:",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = ScrolyTheme.colors.textSecondary,
+                        color = TextSecondaryWarm,
                         modifier = Modifier.padding(bottom = 12.dp)
                     )
                     OutlinedTextField(
@@ -670,16 +839,16 @@ fun SettingsScreen(
                             Text(
                                 "Paste JSON text...",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = ScrolyTheme.colors.textMuted
+                                color = TextWarmGrey
                             )
                         },
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = ScrolyTheme.colors.cardBorder,
-                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            focusedContainerColor = ScrolyTheme.colors.cardElevated,
-                            unfocusedContainerColor = ScrolyTheme.colors.cardElevated
+                            focusedBorderColor = GoldPrimary,
+                            unfocusedBorderColor = GlassStrokeMedium,
+                            focusedTextColor = TextWarmWhite,
+                            unfocusedTextColor = TextWarmWhite,
+                            focusedContainerColor = WarmCardSubtle,
+                            unfocusedContainerColor = WarmCardSubtle
                         )
                     )
                 }
@@ -705,11 +874,7 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showImportDialog = false }) {
-                    Text(
-                        "Cancel",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = ScrolyTheme.colors.textSecondary
-                    )
+                    Text("Cancel", style = MaterialTheme.typography.labelLarge, color = TextWarmGrey)
                 }
             }
         )
@@ -718,10 +883,7 @@ fun SettingsScreen(
 
 @Composable
 fun SettingsGroupHeader(title: String) {
-    ScrolySectionHeader(
-        title = title,
-        accentColor = MaterialTheme.colorScheme.primary
-    )
+    ScrolySectionHeader(title = title, accentColor = GoldPrimary)
 }
 
 @Composable
@@ -741,7 +903,7 @@ fun SettingsSwitchRow(
     ) {
         ScrolyIconBadge(
             icon = icon,
-            tint = if (checked) MaterialTheme.colorScheme.primary else ScrolyTheme.colors.textMuted,
+            tint = if (checked) GoldPrimary else TextWarmGrey,
             size = 38.dp,
             iconSize = 19.dp,
             cornerRadius = 12.dp
@@ -753,13 +915,13 @@ fun SettingsSwitchRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface
+                color = TextWarmWhite
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = ScrolyTheme.colors.textSecondary
+                color = TextWarmGrey
             )
         }
 

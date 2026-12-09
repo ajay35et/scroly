@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -25,14 +26,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.EmojiEvents
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Insights
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Insights
-import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -43,11 +42,15 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -55,14 +58,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.example.data.DailyScroll
 import com.example.receiver.ScrollResetReceiver
-import com.example.ui.screens.AchievementsScreen
-import com.example.ui.screens.AnalyticsScreen
+import com.example.ui.components.BrainMascot
+import com.example.ui.components.MascotMood
+import com.example.ui.screens.BlocksScreen
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.MoodResultScreen
 import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.PaywallScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.GlassStrokeSoft
+import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.MyApplicationTheme
-import com.example.ui.theme.ScrolyTheme
+import com.example.ui.theme.NavBarWarmBg
+import com.example.ui.theme.TextWarmGrey
+import com.example.ui.theme.WarmObsidianBg
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -93,22 +105,29 @@ class MainActivity : ComponentActivity() {
             MyApplicationTheme {
                 val repository = (application as ScrollApplication).repository
                 val onboardingCompleted by repository.preferencesManager.onboardingCompletedFlow.collectAsState(initial = false)
+                var showSplash by remember { mutableStateOf(true) }
+
+                LaunchedEffect(Unit) {
+                    delay(850)
+                    showSplash = false
+                }
 
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
+                    color = WarmObsidianBg
                 ) {
                     AnimatedContent(
-                        targetState = onboardingCompleted,
+                        targetState = if (showSplash) 0 else if (onboardingCompleted) 2 else 1,
                         transitionSpec = {
-                            fadeIn(tween(240)) togetherWith fadeOut(tween(180))
+                            fadeIn(tween(260)) togetherWith fadeOut(tween(180))
                         },
-                        label = "onboarding_switch"
-                    ) { completed ->
-                        if (completed) {
-                            MainTabbedContainer(repository = repository)
-                        } else {
-                            OnboardingScreen(
+                        label = "root_flow_switch"
+                    ) { stage ->
+                        when (stage) {
+                            // Screen 1: Splash (#0A0907 + pink brain mascot, no text)
+                            0 -> SplashMascotView()
+                            // Screen 2: Gamified Onboarding
+                            1 -> OnboardingScreen(
                                 onCompleted = {
                                     val scope = LifecycleOwnerKtx.getScope(this@MainActivity)
                                     scope.launch {
@@ -116,6 +135,8 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             )
+                            // Main 3-Tab Container (Today / Blocks / Account)
+                            else -> MainTabbedContainer(repository = repository)
                         }
                     }
                 }
@@ -136,7 +157,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-// Small helper to get standard CoroutineScope from ComponentActivity
+@Composable
+private fun SplashMascotView() {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(WarmObsidianBg),
+        contentAlignment = Alignment.Center
+    ) {
+        BrainMascot(
+            mood = MascotMood.HAPPY,
+            size = 148.dp,
+            showCrown = false,
+            showHands = true,
+            animateBounce = true
+        )
+    }
+}
+
 object LifecycleOwnerKtx {
     fun getScope(activity: ComponentActivity): androidx.lifecycle.LifecycleCoroutineScope {
         return activity.lifecycleScope
@@ -154,83 +192,133 @@ private data class NavTabItem(
 fun MainTabbedContainer(
     repository: com.example.data.ScrollRepository
 ) {
-    var selectedTab by remember { mutableStateOf(0) }
+    val scope = rememberCoroutineScope()
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var blocksInitialSubTab by remember { mutableIntStateOf(0) }
+    var showPaywall by remember { mutableStateOf(false) }
+    var moodResultState by remember { mutableStateOf<Boolean?>(null) } // true = Win, false = Lose
+
+    val todayScroll by repository.getTodayScrollFlow().collectAsState(initial = DailyScroll(""))
+    val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
+    val currentStreak by repository.preferencesManager.currentStreakFlow.collectAsState(initial = 0)
+
     val tabs = remember {
         listOf(
-            NavTabItem("Home", Icons.Rounded.Home, Icons.Outlined.Home, "nav_tab_home"),
-            NavTabItem("Analytics", Icons.Rounded.Insights, Icons.Outlined.Insights, "nav_tab_analytics"),
-            NavTabItem("Badges", Icons.Rounded.EmojiEvents, Icons.Outlined.EmojiEvents, "nav_tab_badges"),
-            NavTabItem("Settings", Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_tab_settings")
+            NavTabItem("Today", Icons.Rounded.Home, Icons.Outlined.Home, "nav_tab_home"),
+            NavTabItem("Blocks", Icons.Rounded.Shield, Icons.Outlined.Shield, "nav_tab_blocks"),
+            NavTabItem("Account", Icons.Rounded.Person, Icons.Outlined.Person, "nav_tab_settings")
         )
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        bottomBar = {
-            Column {
-                HorizontalDivider(
-                    thickness = 1.dp,
-                    color = ScrolyTheme.colors.cardBorder
-                )
-                NavigationBar(
-                    containerColor = ScrolyTheme.colors.navBarBackground,
-                    contentColor = MaterialTheme.colorScheme.primary,
-                    tonalElevation = 0.dp,
-                    windowInsets = WindowInsets.navigationBars
-                ) {
-                    tabs.forEachIndexed { index, item ->
-                        val isSelected = selectedTab == index
-                        NavigationBarItem(
-                            selected = isSelected,
-                            onClick = { selectedTab = index },
-                            modifier = Modifier.testTag(item.testTag),
-                            icon = {
-                                Icon(
-                                    imageVector = if (isSelected) item.selectedIcon else item.unselectedIcon,
-                                    contentDescription = item.label,
-                                    modifier = Modifier.size(24.dp)
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = WarmObsidianBg,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                Column {
+                    HorizontalDivider(
+                        thickness = 1.dp,
+                        color = GlassStrokeSoft
+                    )
+                    NavigationBar(
+                        containerColor = NavBarWarmBg,
+                        contentColor = GoldPrimary,
+                        tonalElevation = 0.dp,
+                        windowInsets = WindowInsets.navigationBars
+                    ) {
+                        tabs.forEachIndexed { index, item ->
+                            val isSelected = selectedTab == index
+                            NavigationBarItem(
+                                selected = isSelected,
+                                onClick = {
+                                    if (index == 1 && selectedTab != 1) {
+                                        blocksInitialSubTab = 0
+                                    }
+                                    selectedTab = index
+                                },
+                                modifier = Modifier.testTag(item.testTag),
+                                icon = {
+                                    Icon(
+                                        imageVector = if (isSelected) item.selectedIcon else item.unselectedIcon,
+                                        contentDescription = item.label,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = item.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium
+                                    )
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = GoldPrimary,
+                                    selectedTextColor = GoldPrimary,
+                                    indicatorColor = GoldPrimary.copy(alpha = 0.16f),
+                                    unselectedIconColor = TextWarmGrey,
+                                    unselectedTextColor = TextWarmGrey
                                 )
-                            },
-                            label = {
-                                Text(
-                                    text = item.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                )
-                            },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = MaterialTheme.colorScheme.primary,
-                                selectedTextColor = MaterialTheme.colorScheme.primary,
-                                indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                                unselectedIconColor = ScrolyTheme.colors.textMuted,
-                                unselectedTextColor = ScrolyTheme.colors.textMuted
                             )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                AnimatedContent(
+                    targetState = selectedTab,
+                    transitionSpec = {
+                        fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                    },
+                    label = "main_tab_transition"
+                ) { tab ->
+                    when (tab) {
+                        0 -> DashboardScreen(
+                            repository = repository,
+                            onOpenBattle = {
+                                blocksInitialSubTab = 1
+                                selectedTab = 1
+                            },
+                            onOpenPaywall = { showPaywall = true },
+                            onOpenMoodResult = { isWin -> moodResultState = isWin }
+                        )
+                        1 -> BlocksScreen(
+                            repository = repository,
+                            initialSubTab = blocksInitialSubTab,
+                            onOpenPaywall = { showPaywall = true }
+                        )
+                        else -> SettingsScreen(
+                            repository = repository,
+                            onOpenPaywall = { showPaywall = true }
                         )
                     }
                 }
             }
         }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            AnimatedContent(
-                targetState = selectedTab,
-                transitionSpec = {
-                    fadeIn(tween(180)) togetherWith fadeOut(tween(140))
-                },
-                label = "main_tab_transition"
-            ) { tab ->
-                when (tab) {
-                    0 -> DashboardScreen(repository = repository)
-                    1 -> AnalyticsScreen(repository = repository)
-                    2 -> AchievementsScreen(repository = repository)
-                    3 -> SettingsScreen(repository = repository)
+
+        // Full-Screen Paywall Overlay (Screen 6)
+        if (showPaywall) {
+            PaywallScreen(onDismiss = { showPaywall = false })
+        }
+
+        // Full-Screen Win / Lose Mood Result Overlay (Screen 7)
+        moodResultState?.let { isWin ->
+            MoodResultScreen(
+                isWin = isWin,
+                todayCount = todayScroll.total,
+                dailyGoal = dailyGoal,
+                streak = currentStreak,
+                onDismiss = { moodResultState = null },
+                onLockNow = {
+                    scope.launch {
+                        repository.preferencesManager.setDailyProtectionEnabled(true)
+                    }
                 }
-            }
+            )
         }
     }
 }

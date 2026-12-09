@@ -1,13 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="obsidian_bg">#FF0B0B10</color>
-    <color name="coral_primary">#FFFF4D79</color>
-    <color name="cyan_secondary">#FF2ED3C6</color>
-    <color name="purple_200">#FFFF8FA8</color>
-    <color name="purple_500">#FFFF4D79</color>
-    <color name="purple_700">#FFD6335E</color>
-    <color name="teal_200">#FF2ED3C6</color>
-    <color name="teal_700">#FF0D9488</color>
+    <color name="warm_obsidian_bg">#0A0907</color>
+    <color name="warm_card_surface">#292720</color>
+    <color name="gold_primary">#FFD642</color>
+    <color name="amber_glow">#FFB000</color>
+    <color name="warm_cream">#FFE9B4</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 </resources>

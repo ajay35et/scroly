@@ -6,141 +6,97 @@
     android:background="@drawable/widget_background"
     android:orientation="vertical"
     android:gravity="center_vertical"
-    android:padding="10dp">
+    android:padding="14dp">
 
-    <!-- Header -->
-    <TextView
-        android:id="@+id/widget_title"
-        android:layout_width="wrap_content"
+    <!-- Top row: Streak / Title + Mascot -->
+    <LinearLayout
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Scroll"
-        android:textColor="#00BCD4"
-        android:textSize="12sp"
-        android:textStyle="bold" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
 
-    <!-- Total Display -->
+        <TextView
+            android:id="@+id/widget_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Scroly 🔥"
+            android:textColor="#FFD642"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:maxLines="1" />
+
+        <ImageView
+            android:id="@+id/widget_mascot_icon"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:src="@drawable/ic_widget_brain_happy"
+            android:contentDescription="Brain mascot" />
+    </LinearLayout>
+
+    <!-- Big Key Number + One-line Status -->
     <LinearLayout
         android:id="@+id/total_container"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:layout_marginTop="2dp">
+        android:layout_marginTop="4dp">
 
         <TextView
             android:id="@+id/widget_total_count"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="0 / 200"
+            android:text="0"
             android:textColor="#FFFFFF"
-            android:textSize="22sp"
-            android:textStyle="bold" />
+            android:textSize="32sp"
+            android:textStyle="bold"
+            android:maxLines="1" />
+
+        <TextView
+            android:id="@+id/widget_status_line"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="200 left of 200"
+            android:textColor="#D9FCFFFA"
+            android:textSize="11sp"
+            android:maxLines="1" />
     </LinearLayout>
 
-    <ImageView
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="#2E2E3E"
-        android:layout_marginTop="4dp"
-        android:layout_marginBottom="4dp" />
-
-    <!-- Platform Stats under count -->
+    <!-- Compact platform counts row -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical">
+        android:orientation="horizontal"
+        android:layout_marginTop="6dp">
 
-        <!-- Insta -->
-        <LinearLayout
+        <TextView
+            android:id="@+id/widget_instagram_count"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="center_vertical"
-            android:layout_marginTop="0dp"
-            android:layout_marginBottom="0dp">
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="•"
-                android:textColor="#E1306C"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text=" Insta: "
-                android:textColor="#BBFFFFFF"
-                android:textSize="10sp" />
-            <TextView
-                android:id="@+id/widget_instagram_count"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="0"
-                android:textColor="#FFFFFF"
-                android:textSize="10sp"
-                android:textStyle="bold" />
-        </LinearLayout>
+            android:text="IG 0"
+            android:textColor="#FFE9B4"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:layout_marginEnd="6dp" />
 
-        <!-- YT -->
-        <LinearLayout
+        <TextView
+            android:id="@+id/widget_youtube_count"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="center_vertical"
-            android:layout_marginTop="0dp"
-            android:layout_marginBottom="0dp">
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="•"
-                android:textColor="#FF0000"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text=" YT: "
-                android:textColor="#BBFFFFFF"
-                android:textSize="10sp" />
-            <TextView
-                android:id="@+id/widget_youtube_count"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="0"
-                android:textColor="#FFFFFF"
-                android:textSize="10sp"
-                android:textStyle="bold" />
-        </LinearLayout>
+            android:text="YT 0"
+            android:textColor="#FFE9B4"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:layout_marginEnd="6dp" />
 
-        <!-- FB -->
-        <LinearLayout
+        <TextView
+            android:id="@+id/widget_facebook_count"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="center_vertical"
-            android:layout_marginTop="0dp"
-            android:layout_marginBottom="0dp">
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="•"
-                android:textColor="#1877F2"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text=" FB: "
-                android:textColor="#BBFFFFFF"
-                android:textSize="10sp" />
-            <TextView
-                android:id="@+id/widget_facebook_count"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="0"
-                android:textColor="#FFFFFF"
-                android:textSize="10sp"
-                android:textStyle="bold" />
-        </LinearLayout>
+            android:text="FB 0"
+            android:textColor="#FFE9B4"
+            android:textSize="10sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
 </LinearLayout>
