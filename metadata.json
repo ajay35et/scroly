@@ -1,0 +1,6 @@
+{
+  "name": "Scroly",
+  "description": "Modern dashboard and overlay tracking of social media scrolling habits to help build digital discipline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
