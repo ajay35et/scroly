@@ -50,6 +50,8 @@ import com.example.data.DailyScroll
 import com.example.ui.components.AnimatedBrain
 import com.example.ui.components.brainLevelFor
 import com.example.ui.components.mascotMoodFor
+import com.example.ui.theme.GroteskFontFamily
+import com.example.ui.theme.ScrolyTextStyles
 import com.example.utils.MotivationalMessages
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -506,13 +508,112 @@ fun OverlayScreen(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = if (isGoalBreached && dailyProtectionEnabled) "LIMIT REACHED" else "$todayTotal",
-                color = themeColorTxt,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = (-0.5).sp
+            AnimatedOverlayCounter(
+                count = todayTotal,
+                showLimitReached = isGoalBreached && dailyProtectionEnabled,
+                textColor = themeColorTxt
             )
+        }
+    }
+}
+
+@Composable
+private fun AnimatedOverlayCounter(
+    count: Int,
+    showLimitReached: Boolean,
+    textColor: Color
+) {
+    var previousCount by remember { mutableIntStateOf(count) }
+    val isIncreasing = count >= previousCount
+    val bumpScale = remember { Animatable(1f) }
+
+    LaunchedEffect(count) {
+        if (count != previousCount) {
+            previousCount = count
+            bumpScale.snapTo(1f)
+            bumpScale.animateTo(
+                targetValue = 1.18f,
+                animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing)
+            )
+            bumpScale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
+            )
+        }
+    }
+
+    AnimatedContent(
+        targetState = showLimitReached,
+        transitionSpec = {
+            (fadeIn(animationSpec = tween(180)) + scaleIn(initialScale = 0.9f, animationSpec = tween(180)))
+                .togetherWith(fadeOut(animationSpec = tween(140)) + scaleOut(targetScale = 0.9f, animationSpec = tween(140)))
+        },
+        label = "overlay_limit_toggle"
+    ) { limitReached ->
+        if (limitReached) {
+            Text(
+                text = "LIMIT REACHED",
+                color = textColor,
+                fontFamily = GroteskFontFamily,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.2.sp
+            )
+        } else {
+            val digits = count.coerceAtLeast(0).toString()
+            Row(
+                modifier = Modifier
+                    .animateContentSize(
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
+                    .graphicsLayer {
+                        scaleX = bumpScale.value
+                        scaleY = bumpScale.value
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for (index in digits.indices) {
+                    val placeFromRight = digits.length - 1 - index
+                    key(placeFromRight) {
+                        val digit = digits[index]
+                        AnimatedContent(
+                            targetState = digit,
+                            transitionSpec = {
+                                val enterOffset: (Int) -> Int = { fullHeight ->
+                                    if (isIncreasing) fullHeight else -fullHeight
+                                }
+                                val exitOffset: (Int) -> Int = { fullHeight ->
+                                    if (isIncreasing) -fullHeight else fullHeight
+                                }
+                                (slideInVertically(
+                                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                                    initialOffsetY = enterOffset
+                                ) + fadeIn(animationSpec = tween(durationMillis = 160)))
+                                    .togetherWith(
+                                        slideOutVertically(
+                                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                            targetOffsetY = exitOffset
+                                        ) + fadeOut(animationSpec = tween(durationMillis = 140))
+                                    )
+                                    .using(SizeTransform(clip = true))
+                            },
+                            label = "overlay_digit_$placeFromRight"
+                        ) { targetDigit ->
+                            Text(
+                                text = targetDigit.toString(),
+                                color = textColor,
+                                style = ScrolyTextStyles.overlayCounter
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

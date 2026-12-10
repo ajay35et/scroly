@@ -77,6 +77,17 @@ val TabularNumberFontFamily: FontFamily = if (isUnderTest) {
     )
 }
 
+/**
+ * Cut-down Roboto Medium digits-only font for the floating overlay bubble counter
+ */
+val RobotoMediumNumbersFontFamily: FontFamily = if (isUnderTest) {
+    FontFamily.Monospace
+} else {
+    FontFamily(
+        Font(R.font.roboto_medium_numbers, FontWeight.Medium)
+    )
+}
+
 // Compatibility aliases
 val OutfitFontFamily = GroteskFontFamily
 val PlusJakartaSansFontFamily = InstrumentFontFamily
@@ -104,6 +115,15 @@ object ScrolyTextStyles {
         fontWeight = FontWeight.Medium,
         fontSize = 18.sp,
         lineHeight = 22.sp,
+        fontFeatureSettings = "tnum"
+    )
+
+    val overlayCounter = TextStyle(
+        fontFamily = RobotoMediumNumbersFontFamily,
+        fontWeight = FontWeight.Medium,
+        fontSize = 18.sp,
+        lineHeight = 22.sp,
+        letterSpacing = (-0.2).sp,
         fontFeatureSettings = "tnum"
     )
 
