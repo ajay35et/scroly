@@ -377,6 +377,117 @@ private fun AccountPreferencesContent(
                 }
             }
 
+            // Weekly Leaderboard Controls
+            Column {
+                SettingsGroupHeader("Weekly leaderboard")
+                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            ScrolyIconBadge(
+                                icon = Icons.Rounded.EmojiEvents,
+                                tint = GoldPrimary,
+                                size = 38.dp,
+                                iconSize = 19.dp,
+                                cornerRadius = 12.dp
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "Leaderboard nickname",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TextWarmWhite
+                                )
+                                Text(
+                                    text = if (leaderboardJoined) "$userName • changeable every 7 days" else userName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextWarmGrey
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(GoldPrimary.copy(alpha = 0.16f))
+                                .border(1.dp, GoldPrimary.copy(alpha = 0.4f), CircleShape)
+                                .testTag("settings_edit_nickname_button")
+                                .clickable {
+                                    tempNickname = userName
+                                    nicknameError = null
+                                    showEditNicknameDialog = true
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                androidx.compose.material3.Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Edit nickname",
+                                    tint = GoldPrimary,
+                                    modifier = Modifier.width(14.dp)
+                                )
+                                Text(
+                                    text = "Edit",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = GoldPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 12.dp))
+
+                    SettingsSwitchRow(
+                        title = "Show me on leaderboard",
+                        subtitle = "Share weekly reel counts in Champion & Doomscroller boards.",
+                        checked = leaderboardEnabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                when (val res = leaderboardRepo.setLeaderboardVisibility(enabled)) {
+                                    is ApiResult.Success -> {
+                                        Toast.makeText(
+                                            context,
+                                            if (enabled) "Visible on weekly leaderboard" else "Hidden from weekly leaderboard",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    is ApiResult.Error -> {
+                                        Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
+                        icon = Icons.Rounded.Visibility,
+                        paddingValues = PaddingValues(0.dp)
+                    )
+
+                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 14.dp))
+
+                    ScrolyDangerButton(
+                        text = if (isDeletingLeaderboard) "Deleting..." else "Delete my leaderboard data",
+                        icon = Icons.Rounded.DeleteOutline,
+                        onClick = {
+                            if (!isDeletingLeaderboard) {
+                                showDeleteLeaderboardDialog = true
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("delete_leaderboard_data_button")
+                    )
+                }
+            }
+
             // 1. Daily Limit Config
             Column {
                 SettingsGroupHeader("Daily scroll limit")
