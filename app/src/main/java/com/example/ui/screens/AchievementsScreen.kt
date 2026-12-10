@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.Achievement
 import com.example.data.ScrollRepository
+import com.example.ui.components.AchievementsSkeleton
 import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.DeepAmberBrown
 import com.example.ui.theme.GlassStrokeSoft
@@ -64,7 +65,12 @@ fun AchievementsScreen(
     repository: ScrollRepository,
     showTopHeader: Boolean = true
 ) {
-    val achievements by repository.allAchievements.collectAsState(initial = emptyList())
+    val achievementsOrNull: List<Achievement>? by repository.allAchievements.collectAsState(initial = null)
+    if (achievementsOrNull == null) {
+        AchievementsSkeleton(showTopHeader = showTopHeader)
+        return
+    }
+    val achievements = achievementsOrNull!!
     val scrollState = rememberScrollState()
 
     val unlockedCount = achievements.count { it.unlocked }

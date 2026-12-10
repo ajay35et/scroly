@@ -50,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
+import com.example.ui.components.BlocksSkeleton
 import com.example.ui.theme.FacebookColor
 import com.example.ui.theme.GlassStrokeSoft
 import com.example.ui.theme.GoldLockBadge
@@ -158,11 +159,17 @@ fun BlocksScreen(
 private fun BlocksRulesContent(
     repository: ScrollRepository
 ) {
+    val todayScrollOrNull: DailyScroll? by repository.getTodayScrollFlow().collectAsState(initial = null)
+    if (todayScrollOrNull == null) {
+        BlocksSkeleton()
+        return
+    }
+    val todayScroll = todayScrollOrNull!!
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
 
-    val todayScroll by repository.getTodayScrollFlow().collectAsState(initial = DailyScroll(""))
     val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
     val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = true)
 

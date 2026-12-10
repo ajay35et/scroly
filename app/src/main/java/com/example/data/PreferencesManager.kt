@@ -20,6 +20,7 @@ class PreferencesManager(private val context: Context) {
         
         // Overlay Settings
         val OVERLAY_TRANSPARENCY = floatPreferencesKey("overlay_transparency")
+        val OVERLAY_SCALE = floatPreferencesKey("overlay_scale")
         val OVERLAY_SIZE = intPreferencesKey("overlay_size") // 1 = Small, 2 = Medium, 3 = Large
         val OVERLAY_LOCKED = booleanPreferencesKey("overlay_locked")
         val OVERLAY_DARK_THEME = booleanPreferencesKey("overlay_dark_theme")
@@ -94,6 +95,10 @@ class PreferencesManager(private val context: Context) {
         preferences[OVERLAY_TRANSPARENCY] ?: 0.85f
     }
 
+    val overlayScaleFlow: Flow<Float> = context.dataStore.data.map { preferences ->
+        (preferences[OVERLAY_SCALE] ?: 1.0f).coerceIn(0.7f, 1.6f)
+    }
+
     val overlaySizeFlow: Flow<Int> = context.dataStore.data.map { preferences ->
         preferences[OVERLAY_SIZE] ?: 2 // Medium by default
     }
@@ -162,6 +167,12 @@ class PreferencesManager(private val context: Context) {
     suspend fun setOverlayTransparency(alpha: Float) {
         context.dataStore.edit { preferences ->
             preferences[OVERLAY_TRANSPARENCY] = alpha
+        }
+    }
+
+    suspend fun setOverlayScale(scale: Float) {
+        context.dataStore.edit { preferences ->
+            preferences[OVERLAY_SCALE] = scale.coerceIn(0.7f, 1.6f)
         }
     }
 

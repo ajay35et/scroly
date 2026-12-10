@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
+import com.example.ui.components.AnalyticsSkeleton
 import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.FacebookColor
 import com.example.ui.theme.GlassStrokeSoft
@@ -84,7 +85,12 @@ fun AnalyticsScreen(
     repository: ScrollRepository,
     showTopHeader: Boolean = true
 ) {
-    val allScrolls by repository.allDailyScrolls.collectAsState(initial = emptyList())
+    val allScrollsOrNull: List<DailyScroll>? by repository.allDailyScrolls.collectAsState(initial = null)
+    if (allScrollsOrNull == null) {
+        AnalyticsSkeleton(showTopHeader = showTopHeader)
+        return
+    }
+    val allScrolls = allScrollsOrNull!!
     val scrollState = rememberScrollState()
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Weekly, 1 = Monthly
 

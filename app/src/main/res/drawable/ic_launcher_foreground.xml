@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/img_brain_app_icon_1796817500322"
+        android:width="100dp"
+        android:height="100dp"
+        android:drawable="@drawable/scroly_app_icon_full"
         android:gravity="center" />
 </layer-list>

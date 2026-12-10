@@ -35,7 +35,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.BugReport
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEvents
@@ -66,28 +65,26 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.ScrollApplication
-import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
 import com.example.leaderboard.ApiResult
 import com.example.leaderboard.LeaderboardRepository
-import com.example.ui.components.HomeWidgetPreviewPair
+import com.example.ui.components.AnimatedBrain
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.GlassStrokeMedium
 import com.example.ui.theme.GlassStrokeSoft
 import com.example.ui.theme.GoldPrimary
 import com.example.ui.theme.InfoBlue
-import com.example.ui.theme.MoodScene
 import com.example.ui.theme.OnGoldDark
 import com.example.ui.theme.ScrolyCard
 import com.example.ui.theme.ScrolyDangerButton
@@ -99,6 +96,7 @@ import com.example.ui.theme.ScrolySectionHeader
 import com.example.ui.theme.ScrolySlider
 import com.example.ui.theme.ScrolyStatusPill
 import com.example.ui.theme.ScrolySwitch
+import com.example.ui.theme.ScrolyTextStyles
 import com.example.ui.theme.TextSecondaryWarm
 import com.example.ui.theme.TextWarmGrey
 import com.example.ui.theme.TextWarmWhite
@@ -112,6 +110,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -134,7 +133,7 @@ fun SettingsScreen(
                 .padding(top = 14.dp, bottom = 10.dp)
         ) {
             ScrolyScreenHeader(
-                eyebrow = "Profile, widgets & shield",
+                eyebrow = "Profile & shield",
                 title = "Account"
             )
 
@@ -191,16 +190,14 @@ private fun AccountPreferencesContent(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val clipboardManager = LocalClipboardManager.current
     val scrollState = rememberScrollState()
 
-    val todayScroll by repository.getTodayScrollFlow().collectAsState(initial = DailyScroll(""))
-    val currentStreak by repository.preferencesManager.currentStreakFlow.collectAsState(initial = 0)
     val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
     val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = false)
     val notificationsEnabled by repository.preferencesManager.notificationsEnabledFlow.collectAsState(initial = true)
     val vibrationsEnabled by repository.preferencesManager.vibrationsEnabledFlow.collectAsState(initial = true)
     val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = 0.85f)
+    val overlayScale by repository.preferencesManager.overlayScaleFlow.collectAsState(initial = 1.0f)
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
     val leaderboardJoined by repository.preferencesManager.leaderboardJoinedFlow.collectAsState(initial = false)
     val leaderboardEnabled by repository.preferencesManager.leaderboardEnabledFlow.collectAsState(initial = true)
@@ -258,17 +255,6 @@ private fun AccountPreferencesContent(
                 .widthIn(max = 600.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Home-Screen Widget Preview (Small + Medium with fixed default scene)
-            Column {
-                SettingsGroupHeader("Home-screen widgets")
-                HomeWidgetPreviewPair(
-                    todayCount = todayScroll.total,
-                    dailyGoal = dailyGoal,
-                    streak = currentStreak,
-                    scene = MoodScene.MORNING
-                )
-            }
-
             // Weekly Leaderboard Controls
             Column {
                 SettingsGroupHeader("Weekly leaderboard")
@@ -503,32 +489,130 @@ private fun AccountPreferencesContent(
                 }
             }
 
-            // 4. Data Backups (Export JSON only)
+            // 4. Overlay Size Setting (separate section directly below Floating overlay)
             Column {
-                SettingsGroupHeader("Data backups")
+                SettingsGroupHeader("Overlay size")
                 ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                    Text(
-                        text = "Nothing leaves your phone unless you export it yourself.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextWarmGrey
-                    )
+                    val safeScale = overlayScale.coerceIn(0.7f, 1.6f)
+                    val cornerRadius = (16f * safeScale).dp
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Bubble scale",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextWarmWhite
+                            )
+                            Text(
+                                text = "Resize the floating counter bubble",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextWarmGrey
+                            )
+                        }
+                        Text(
+                            text = "${(safeScale * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = GoldPrimary
+                        )
+                    }
 
-                    ScrolyPrimaryButton(
-                        text = "Export JSON",
-                        icon = Icons.Rounded.CloudDownload,
-                        onClick = {
-                            scope.launch {
-                                val json = repository.exportToJson()
-                                clipboardManager.setText(AnnotatedString(json))
-                                Toast.makeText(context, "Data JSON copied to clipboard!", Toast.LENGTH_LONG).show()
-                            }
-                        },
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Live scaled bubble preview
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("export_json_button")
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(WarmCardSubtle)
+                            .border(1.dp, GlassStrokeSoft, RoundedCornerShape(16.dp))
+                            .padding(vertical = 16.dp, horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .alpha(overlayTransparency)
+                                .clip(RoundedCornerShape(cornerRadius))
+                                .background(Color(0xEE1A1A1A))
+                                .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(cornerRadius))
+                                .padding(horizontal = (14f * safeScale).dp, vertical = (8f * safeScale).dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                AnimatedBrain(
+                                    level = 1,
+                                    size = (30f * safeScale).dp,
+                                    minAnimatedSize = 96.dp
+                                )
+                                Spacer(modifier = Modifier.width((8f * safeScale).dp))
+                                Text(
+                                    text = "42",
+                                    color = Color.White,
+                                    style = ScrolyTextStyles.overlayCounter.copy(
+                                        fontSize = (18f * safeScale).sp,
+                                        lineHeight = (22f * safeScale).sp
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    ScrolySlider(
+                        value = safeScale,
+                        onValueChange = {
+                            scope.launch { repository.preferencesManager.setOverlayScale(it) }
+                        },
+                        valueRange = 0.7f..1.6f,
+                        modifier = Modifier.testTag("overlay_size_slider")
                     )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val presets = listOf(
+                            "Small" to 0.80f,
+                            "Normal" to 1.00f,
+                            "Large" to 1.30f,
+                            "XL" to 1.55f
+                        )
+                        presets.forEach { (label, presetValue) ->
+                            val isSelected = kotlin.math.abs(safeScale - presetValue) < 0.08f
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) GoldPrimary else WarmCardSubtle)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isSelected) GoldPrimary else GlassStrokeSoft,
+                                        shape = CircleShape
+                                    )
+                                    .testTag("overlay_size_preset_${label.lowercase()}")
+                                    .clickable {
+                                        scope.launch { repository.preferencesManager.setOverlayScale(presetValue) }
+                                    }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isSelected) OnGoldDark else TextWarmGrey,
+                                    fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

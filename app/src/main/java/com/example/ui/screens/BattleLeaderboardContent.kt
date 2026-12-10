@@ -27,7 +27,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -79,7 +78,9 @@ import com.example.leaderboard.LeaderboardRepository
 import com.example.leaderboard.LeaderboardRow
 import com.example.leaderboard.SupabaseConfig
 import com.example.ui.components.BrainMascot
+import com.example.ui.components.LeaderboardSheetSkeleton
 import com.example.ui.components.MascotMood
+import com.example.ui.components.PodiumShimmerPlaceholder
 import com.example.ui.components.WeeklyResultsCard
 import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.DangerCrimson
@@ -721,7 +722,9 @@ private fun WeeklyPodiumCard(
 
             when {
                 loadState.isLoading && loadState.rows.isEmpty() -> {
-                    PodiumLoadingPlaceholder()
+                    PodiumShimmerPlaceholder(
+                        barHeights = PODIUM_SLOTS.map { it.rank to it.barHeight }
+                    )
                 }
                 loadState.errorMessage != null && loadState.rows.isEmpty() -> {
                     Column(
@@ -874,45 +877,6 @@ private fun WeeklyPodiumCard(
 }
 
 @Composable
-private fun PodiumLoadingPlaceholder() {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.Bottom
-    ) {
-        PODIUM_SLOTS.forEach { slot ->
-            Column(
-                modifier = Modifier.weight(1f),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(if (slot.rank == 1) 46.dp else 36.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.12f))
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(slot.barHeight)
-                        .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomStart = 8.dp, bottomEnd = 8.dp))
-                        .background(Color.White.copy(alpha = 0.12f))
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Box(
-                    modifier = Modifier
-                        .width(44.dp)
-                        .height(18.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.12f))
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun FullLeaderboardSheetContent(
     selectedBoard: LeaderboardBoard,
     loadState: LeaderboardLoadState,
@@ -977,14 +941,7 @@ private fun FullLeaderboardSheetContent(
 
         when {
             loadState.isLoading && loadState.rows.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(220.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = GoldPrimary)
-                }
+                LeaderboardSheetSkeleton()
             }
             loadState.errorMessage != null && loadState.rows.isEmpty() -> {
                 Column(

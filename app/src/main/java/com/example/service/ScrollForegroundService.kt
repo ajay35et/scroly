@@ -157,7 +157,7 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 else
                     WindowManager.LayoutParams.TYPE_PHONE,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
@@ -315,16 +315,18 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 fun OverlayScreen(
     repository: com.example.data.ScrollRepository
 ) {
-    // Collect the current package name from ScrollAccessibilityService
     val currentApp by ScrollAccessibilityService.currentApp.collectAsState(initial = "")
     val isYtShortsActive by ScrollAccessibilityService.isYtShortsActive.collectAsState(initial = false)
     val isInstaReelsActive by ScrollAccessibilityService.isInstaReelsActive.collectAsState(initial = false)
-    // TEMP: show overlay in all of Instagram until Reels fingerprint is calibrated from TreeDump. Revert to (&& isInstaReelsActive) afterwards.
-    val isSupportedApp = remember(currentApp, isYtShortsActive, isInstaReelsActive) {
-        currentApp.contains("facebook", ignoreCase = true) ||
-                currentApp.contains("instagram", ignoreCase = true) ||
-                (currentApp.contains("youtube", ignoreCase = true) && isYtShortsActive)
-    }
+    val isFbReelsActive by ScrollAccessibilityService.isFbReelsActive.collectAsState(initial = false)
+
+    // Show the counter ONLY on YouTube Shorts, Instagram Reels and Facebook Reels.
+    // currentApp is updated instantly on every window change, so on Home / any other app
+    // this becomes false immediately and nothing is drawn.
+    val isSupportedApp =
+        (currentApp.contains("youtube", ignoreCase = true) && isYtShortsActive) ||
+                (currentApp.contains("instagram", ignoreCase = true) && isInstaReelsActive) ||
+                (currentApp.contains("facebook", ignoreCase = true) && isFbReelsActive)
 
     if (!isSupportedApp) {
         Box(modifier = Modifier.size(0.dp))
@@ -333,9 +335,11 @@ fun OverlayScreen(
 
     val todayTotal by ScrollAccessibilityService.todayTotal.collectAsState()
     val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = 0.85f)
+    val overlayScale by repository.preferencesManager.overlayScaleFlow.collectAsState(initial = 1.0f)
     val overlayDarkTheme by repository.preferencesManager.overlayDarkThemeFlow.collectAsState(initial = true)
     val dailyGoal by ScrollAccessibilityService.dailyGoal.collectAsState()
     val dailyProtectionEnabled by ScrollAccessibilityService.dailyProtectionEnabled.collectAsState()
+    val safeScale = overlayScale.coerceIn(0.7f, 1.6f)
 
     // 10 seconds inactivity auto-hide mechanism
     val lastScrollTime by ScrollAccessibilityService.lastScrollTime.collectAsState()
@@ -355,7 +359,6 @@ fun OverlayScreen(
     )
 
     if (overlayAlpha <= 0.01f) {
-        // Completely skip rendering when hidden to avoid any touch capture issues
         Box(modifier = Modifier.size(0.dp))
         return
     }
@@ -367,7 +370,7 @@ fun OverlayScreen(
     val overlayMood = mascotMoodFor(ratio, estimatedMinutes)
     val brainLevel = brainLevelFor(overlayMood)
 
-    // Animated states for controlling the pulsing/shaking trigger
+    // Pulse/shake trigger (every 20 reels, or when the limit is crossed)
     var isAnimActive by remember { mutableStateOf(false) }
     var animTriggerCount by remember { mutableStateOf(0) }
     var prevTotal by remember { mutableStateOf(todayTotal) }
@@ -389,79 +392,6 @@ fun OverlayScreen(
         }
     }
 
-    // Compose Infinite Transition for brain heartbeat & shaking animation
-    val infiniteTransition = rememberInfiniteTransition(label = "brain")
-    
-    // Customize scale range and speed based on overcount
-    val animDurationScale = when {
-        overCount >= 200 -> 120 // Ultra rapid heartbeat for 200+
-        overCount >= 100 -> 240 // Fast heartbeat for 100+
-        overCount > 0 -> 480 // Medium heartbeat for tired 0-100 overcount
-        else -> 1000 // Calm, slow heartbeat
-    }
-
-    val minScale = when {
-        overCount >= 200 -> 0.75f
-        overCount >= 100 -> 0.82f
-        overCount > 0 -> 0.90f
-        else -> 0.95f
-    }
-
-    val maxScale = when {
-        overCount >= 200 -> 1.4f
-        overCount >= 100 -> 1.25f
-        overCount > 0 -> 1.12f
-        else -> 1.05f
-    }
-
-    val scale by infiniteTransition.animateFloat(
-        initialValue = minScale,
-        targetValue = maxScale,
-        animationSpec = infiniteRepeatable(
-            animation = tween(animDurationScale, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "scale"
-    )
-
-    // Shaking rotation animation
-    val animDurationRotate = when {
-        overCount >= 200 -> 90 // High speed panic shake
-        overCount >= 100 -> 160 // Fast shake
-        overCount > 0 -> 350 // Medium sway
-        else -> 1000 // No shake
-    }
-
-    val maxRot = when {
-        overCount >= 200 -> 15f
-        overCount >= 100 -> 8f
-        overCount > 0 -> 3f
-        else -> 0f
-    }
-
-    val rotation by infiniteTransition.animateFloat(
-        initialValue = -maxRot,
-        targetValue = maxRot,
-        animationSpec = infiniteRepeatable(
-            animation = tween(animDurationRotate, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "rotation"
-    )
-
-    // Smoothly interpolate between active animating state and standard static state
-    val smoothScale by animateFloatAsState(
-        targetValue = if (isAnimActive) scale else 1.0f,
-        animationSpec = tween(durationMillis = 300),
-        label = "smooth_scale"
-    )
-
-    val smoothRotation by animateFloatAsState(
-        targetValue = if (isAnimActive) rotation else 0.0f,
-        animationSpec = tween(durationMillis = 300),
-        label = "smooth_rotation"
-    )
-
     val themeColorBg = if (overlayDarkTheme) {
         if (isGoalBreached) Color(0xEE2D1B1B) else Color(0xEE1A1A1A)
     } else {
@@ -480,40 +410,113 @@ fun OverlayScreen(
         if (overlayDarkTheme) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.15f)
     }
 
+    val cornerRadius = (16f * safeScale).dp
     Box(
         modifier = Modifier
             .alpha(overlayAlpha)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(cornerRadius))
             .background(themeColorBg)
-            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .border(1.dp, borderColor, RoundedCornerShape(cornerRadius))
+            .padding(horizontal = (14f * safeScale).dp, vertical = (8f * safeScale).dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            // Animated HD Brain icon
-            Box(
-                modifier = Modifier.graphicsLayer {
-                    scaleX = smoothScale
-                    scaleY = smoothScale
-                    rotationZ = smoothRotation
-                },
-                contentAlignment = Alignment.Center
-            ) {
+            BrainPulse(active = isAnimActive, overCount = overCount) {
+                // minAnimatedSize = 96.dp -> uses the light still image here (no animated GIF decoding = no lag)
                 AnimatedBrain(
                     level = brainLevel,
-                    size = 30.dp,
-                    minAnimatedSize = 24.dp
+                    size = (30f * safeScale).dp,
+                    minAnimatedSize = 96.dp
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width((8f * safeScale).dp))
             AnimatedOverlayCounter(
                 count = todayTotal,
                 showLimitReached = isGoalBreached && dailyProtectionEnabled,
-                textColor = themeColorTxt
+                textColor = themeColorTxt,
+                scale = safeScale
             )
         }
+    }
+}
+
+/**
+ * Heartbeat + shake. The infinite transition exists ONLY while [active] is true, and its values
+ * are read inside graphicsLayer {} (draw phase), so nothing recomposes on every frame.
+ */
+@Composable
+private fun BrainPulse(
+    active: Boolean,
+    overCount: Int,
+    content: @Composable () -> Unit
+) {
+    if (!active) {
+        content()
+        return
+    }
+
+    val scaleDuration = when {
+        overCount >= 200 -> 120
+        overCount >= 100 -> 240
+        overCount > 0 -> 480
+        else -> 1000
+    }
+    val minScale = when {
+        overCount >= 200 -> 0.75f
+        overCount >= 100 -> 0.82f
+        overCount > 0 -> 0.90f
+        else -> 0.95f
+    }
+    val maxScale = when {
+        overCount >= 200 -> 1.4f
+        overCount >= 100 -> 1.25f
+        overCount > 0 -> 1.12f
+        else -> 1.05f
+    }
+    val rotDuration = when {
+        overCount >= 200 -> 90
+        overCount >= 100 -> 160
+        overCount > 0 -> 350
+        else -> 1000
+    }
+    val maxRot = when {
+        overCount >= 200 -> 15f
+        overCount >= 100 -> 8f
+        overCount > 0 -> 3f
+        else -> 0f
+    }
+
+    val transition = rememberInfiniteTransition(label = "brain")
+    val scale by transition.animateFloat(
+        initialValue = minScale,
+        targetValue = maxScale,
+        animationSpec = infiniteRepeatable(
+            animation = tween(scaleDuration, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "scale"
+    )
+    val rotation by transition.animateFloat(
+        initialValue = -maxRot,
+        targetValue = maxRot,
+        animationSpec = infiniteRepeatable(
+            animation = tween(rotDuration, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "rotation"
+    )
+
+    Box(
+        modifier = Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            rotationZ = rotation
+        },
+        contentAlignment = Alignment.Center
+    ) {
+        content()
     }
 }
 
@@ -521,35 +524,13 @@ fun OverlayScreen(
 private fun AnimatedOverlayCounter(
     count: Int,
     showLimitReached: Boolean,
-    textColor: Color
+    textColor: Color,
+    scale: Float = 1.0f
 ) {
-    var previousCount by remember { mutableIntStateOf(count) }
-    val isIncreasing = count >= previousCount
-    val bumpScale = remember { Animatable(1f) }
-
-    LaunchedEffect(count) {
-        if (count != previousCount) {
-            previousCount = count
-            bumpScale.snapTo(1f)
-            bumpScale.animateTo(
-                targetValue = 1.18f,
-                animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing)
-            )
-            bumpScale.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                    stiffness = Spring.StiffnessMedium
-                )
-            )
-        }
-    }
-
     AnimatedContent(
         targetState = showLimitReached,
         transitionSpec = {
-            (fadeIn(animationSpec = tween(180)) + scaleIn(initialScale = 0.9f, animationSpec = tween(180)))
-                .togetherWith(fadeOut(animationSpec = tween(140)) + scaleOut(targetScale = 0.9f, animationSpec = tween(140)))
+            fadeIn(animationSpec = tween(150)).togetherWith(fadeOut(animationSpec = tween(100)))
         },
         label = "overlay_limit_toggle"
     ) { limitReached ->
@@ -558,57 +539,40 @@ private fun AnimatedOverlayCounter(
                 text = "LIMIT REACHED",
                 color = textColor,
                 fontFamily = GroteskFontFamily,
-                fontSize = 13.sp,
+                fontSize = (13f * scale).sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 0.2.sp
             )
         } else {
             val digits = count.coerceAtLeast(0).toString()
-            Row(
-                modifier = Modifier
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMediumLow
-                        )
-                    )
-                    .graphicsLayer {
-                        scaleX = bumpScale.value
-                        scaleY = bumpScale.value
-                    },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 for (index in digits.indices) {
                     val placeFromRight = digits.length - 1 - index
                     key(placeFromRight) {
-                        val digit = digits[index]
                         AnimatedContent(
-                            targetState = digit,
+                            targetState = digits[index],
                             transitionSpec = {
-                                val enterOffset: (Int) -> Int = { fullHeight ->
-                                    if (isIncreasing) fullHeight else -fullHeight
-                                }
-                                val exitOffset: (Int) -> Int = { fullHeight ->
-                                    if (isIncreasing) -fullHeight else fullHeight
-                                }
+                                // Digit rolls upward like an odometer. Short + light so it never lags.
                                 (slideInVertically(
-                                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                                    initialOffsetY = enterOffset
-                                ) + fadeIn(animationSpec = tween(durationMillis = 160)))
+                                    animationSpec = tween(180, easing = FastOutSlowInEasing)
+                                ) { fullHeight -> fullHeight } + fadeIn(tween(120)))
                                     .togetherWith(
                                         slideOutVertically(
-                                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                                            targetOffsetY = exitOffset
-                                        ) + fadeOut(animationSpec = tween(durationMillis = 140))
+                                            animationSpec = tween(180, easing = FastOutSlowInEasing)
+                                        ) { fullHeight -> -fullHeight } + fadeOut(tween(100))
                                     )
-                                    .using(SizeTransform(clip = true))
+                                    // snap() = no animated resize -> no layout pass on every frame
+                                    .using(SizeTransform(clip = true) { _, _ -> snap() })
                             },
                             label = "overlay_digit_$placeFromRight"
                         ) { targetDigit ->
                             Text(
                                 text = targetDigit.toString(),
                                 color = textColor,
-                                style = ScrolyTextStyles.overlayCounter
+                                style = ScrolyTextStyles.overlayCounter.copy(
+                                    fontSize = (18f * scale).sp,
+                                    lineHeight = (22f * scale).sp
+                                )
                             )
                         }
                     }

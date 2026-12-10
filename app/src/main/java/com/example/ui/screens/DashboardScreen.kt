@@ -66,7 +66,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
@@ -86,9 +85,12 @@ import com.example.leaderboard.ApiResult
 import com.example.leaderboard.HomeHighlights
 import com.example.leaderboard.LastWeekWinners
 import com.example.leaderboard.LeaderboardRepository
+import com.example.ui.components.DashboardSkeleton
 import com.example.ui.components.MascotProgressRing
+import com.example.ui.components.ShimmerBlock
 import com.example.ui.components.UpdateDownloadIcon
 import com.example.ui.components.WeeklyResultsCard
+import com.example.ui.components.rememberShimmerBrush
 import com.example.ui.components.mascotMoodFor
 import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.BrainPink
@@ -119,7 +121,6 @@ import com.example.ui.theme.TextPureWhite
 import com.example.ui.theme.TextSecondaryWarm
 import com.example.ui.theme.TextWarmGrey
 import com.example.ui.theme.TextWarmWhite
-import com.example.ui.theme.WarmCardElevated
 import com.example.ui.theme.WarmCardSubtle
 import com.example.ui.theme.WarmCardSurface
 import com.example.ui.theme.WarmCream
@@ -223,7 +224,7 @@ fun DashboardScreen(
     }
 
     if (isLoading) {
-        SkeletonLoader()
+        DashboardSkeleton()
         return
     }
 
@@ -527,21 +528,43 @@ fun DashboardScreen(
                             color = GoldPrimary
                         )
                         Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = bannerTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = TextPureWhite,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = bannerSubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondaryWarm,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (leaderboardJoined && highlightsLoading && homeHighlights == null) {
+                            val bannerShimmer = rememberShimmerBrush(
+                                baseColor = Color.White.copy(alpha = 0.14f),
+                                highlightColor = Color.White.copy(alpha = 0.30f)
+                            )
+                            ShimmerBlock(
+                                brush = bannerShimmer,
+                                modifier = Modifier
+                                    .fillMaxWidth(0.75f)
+                                    .height(18.dp),
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            Spacer(modifier = Modifier.height(5.dp))
+                            ShimmerBlock(
+                                brush = bannerShimmer,
+                                modifier = Modifier
+                                    .fillMaxWidth(0.55f)
+                                    .height(14.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                        } else {
+                            Text(
+                                text = bannerTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPureWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = bannerSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondaryWarm,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Box(
@@ -1137,66 +1160,7 @@ private fun DistributionLegendChip(label: String, percent: String, color: Color)
 
 @Composable
 fun SkeletonLoader() {
-    val infiniteTransition = rememberInfiniteTransition(label = "skeleton_shimmer")
-    val shimmerTranslate by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1000f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "shimmer_x"
-    )
-    val shimmerBrush = Brush.linearGradient(
-        colors = listOf(WarmCardSurface, WarmCardElevated, WarmCardSurface),
-        start = Offset(shimmerTranslate - 300f, 0f),
-        end = Offset(shimmerTranslate, 200f)
-    )
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(WarmObsidianBg)
-            .padding(20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Spacer(modifier = Modifier.height(20.dp))
-        Box(
-            modifier = Modifier
-                .size(190.dp)
-                .clip(CircleShape)
-                .background(shimmerBrush)
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .clip(CircleShape)
-                .background(shimmerBrush)
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(92.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(shimmerBrush)
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            repeat(3) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(110.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(shimmerBrush)
-                )
-            }
-        }
-    }
+    DashboardSkeleton()
 }
 
 fun getAchievementIconAndColor(badgeId: String): Pair<ImageVector, Color> {
