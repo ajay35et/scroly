@@ -2,6 +2,9 @@ package com.example
 
 import android.app.Application
 import com.example.data.*
+import com.example.leaderboard.LeaderboardApi
+import com.example.leaderboard.LeaderboardRepository
+import com.example.leaderboard.LeaderboardSyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -20,6 +23,11 @@ class ScrollApplication : Application() {
             this
         )
     }
+    val leaderboardApi by lazy { LeaderboardApi(preferencesManager) }
+    val leaderboardRepository by lazy { LeaderboardRepository(leaderboardApi, preferencesManager) }
+    val leaderboardSyncManager by lazy {
+        LeaderboardSyncManager(leaderboardRepository, repository, preferencesManager, this)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -29,6 +37,9 @@ class ScrollApplication : Application() {
         applicationScope.launch {
             repository.initializeAchievements()
         }
+
+        // Start dirty-flag scroll sync observer for weekly leaderboard
+        leaderboardSyncManager.startObserving()
 
         // Register time-change receiver to update today's date dynamically without background loops
         val timeChangeReceiver = object : android.content.BroadcastReceiver() {

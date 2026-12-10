@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "scroll_guardian_prefs")
@@ -37,6 +38,23 @@ class PreferencesManager(private val context: Context) {
         // Protection Settings
         val DAILY_PROTECTION_ENABLED = booleanPreferencesKey("daily_protection_enabled")
         val LAST_RESET_WEEK = intPreferencesKey("last_reset_week")
+
+        // Weekly Leaderboard & Supabase Auth
+        val LEADERBOARD_USER_ID = stringPreferencesKey("leaderboard_user_id")
+        val LEADERBOARD_ACCESS_TOKEN = stringPreferencesKey("leaderboard_access_token")
+        val LEADERBOARD_REFRESH_TOKEN = stringPreferencesKey("leaderboard_refresh_token")
+        val LEADERBOARD_TOKEN_EXPIRES_AT = longPreferencesKey("leaderboard_token_expires_at")
+        val LEADERBOARD_JOINED = booleanPreferencesKey("leaderboard_joined")
+        val LEADERBOARD_ENABLED = booleanPreferencesKey("leaderboard_enabled")
+        val LAST_LEADERBOARD_UPLOAD_AT = longPreferencesKey("last_leaderboard_upload_at")
+        val LAST_HEARTBEAT_DAY = stringPreferencesKey("last_heartbeat_day")
+
+        // Offline Leaderboard Cache
+        val CACHE_CHAMPION_TOP5 = stringPreferencesKey("cache_champion_top5")
+        val CACHE_DOOMSCROLLER_TOP5 = stringPreferencesKey("cache_doomscroller_top5")
+        val CACHE_CHAMPION_FULL50 = stringPreferencesKey("cache_champion_full50")
+        val CACHE_DOOMSCROLLER_FULL50 = stringPreferencesKey("cache_doomscroller_full50")
+        val CACHE_HOME_HIGHLIGHTS = stringPreferencesKey("cache_home_highlights")
     }
 
     val userNameFlow: Flow<String> = context.dataStore.data.map { preferences ->
@@ -219,4 +237,103 @@ class PreferencesManager(private val context: Context) {
             preferences[LAST_RESET_WEEK] = week
         }
     }
+
+    val leaderboardJoinedFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[LEADERBOARD_JOINED] ?: false
+    }
+
+    val leaderboardEnabledFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[LEADERBOARD_ENABLED] ?: true
+    }
+
+    val lastLeaderboardUploadAtFlow: Flow<Long> = context.dataStore.data.map { preferences ->
+        preferences[LAST_LEADERBOARD_UPLOAD_AT] ?: 0L
+    }
+
+    val lastHeartbeatDayFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[LAST_HEARTBEAT_DAY] ?: ""
+    }
+
+    suspend fun getLeaderboardAuthSnapshot(): LeaderboardAuthSnapshot {
+        val prefs = context.dataStore.data.first()
+        return LeaderboardAuthSnapshot(
+            userId = prefs[LEADERBOARD_USER_ID].orEmpty(),
+            accessToken = prefs[LEADERBOARD_ACCESS_TOKEN].orEmpty(),
+            refreshToken = prefs[LEADERBOARD_REFRESH_TOKEN].orEmpty(),
+            expiresAtEpochSec = prefs[LEADERBOARD_TOKEN_EXPIRES_AT] ?: 0L
+        )
+    }
+
+    suspend fun saveLeaderboardAuthSnapshot(
+        userId: String,
+        accessToken: String,
+        refreshToken: String,
+        expiresAtEpochSec: Long
+    ) {
+        context.dataStore.edit { preferences ->
+            preferences[LEADERBOARD_USER_ID] = userId
+            preferences[LEADERBOARD_ACCESS_TOKEN] = accessToken
+            preferences[LEADERBOARD_REFRESH_TOKEN] = refreshToken
+            preferences[LEADERBOARD_TOKEN_EXPIRES_AT] = expiresAtEpochSec
+        }
+    }
+
+    suspend fun setLeaderboardJoined(joined: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[LEADERBOARD_JOINED] = joined
+        }
+    }
+
+    suspend fun setLeaderboardEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[LEADERBOARD_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setLastLeaderboardUploadAt(timestampMs: Long) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_LEADERBOARD_UPLOAD_AT] = timestampMs
+        }
+    }
+
+    suspend fun setLastHeartbeatDay(dayIso: String) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_HEARTBEAT_DAY] = dayIso
+        }
+    }
+
+    suspend fun getCachedJson(key: Preferences.Key<String>): String? {
+        return context.dataStore.data.first()[key]
+    }
+
+    suspend fun saveCachedJson(key: Preferences.Key<String>, json: String) {
+        context.dataStore.edit { preferences ->
+            preferences[key] = json
+        }
+    }
+
+    suspend fun clearAllLeaderboardData() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(LEADERBOARD_USER_ID)
+            preferences.remove(LEADERBOARD_ACCESS_TOKEN)
+            preferences.remove(LEADERBOARD_REFRESH_TOKEN)
+            preferences.remove(LEADERBOARD_TOKEN_EXPIRES_AT)
+            preferences[LEADERBOARD_JOINED] = false
+            preferences[LEADERBOARD_ENABLED] = true
+            preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
+            preferences.remove(LAST_HEARTBEAT_DAY)
+            preferences.remove(CACHE_CHAMPION_TOP5)
+            preferences.remove(CACHE_DOOMSCROLLER_TOP5)
+            preferences.remove(CACHE_CHAMPION_FULL50)
+            preferences.remove(CACHE_DOOMSCROLLER_FULL50)
+            preferences.remove(CACHE_HOME_HIGHLIGHTS)
+        }
+    }
 }
+
+data class LeaderboardAuthSnapshot(
+    val userId: String,
+    val accessToken: String,
+    val refreshToken: String,
+    val expiresAtEpochSec: Long
+)

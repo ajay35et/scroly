@@ -71,14 +71,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ScrollApplication
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
+import com.example.leaderboard.ApiErrorCode
+import com.example.leaderboard.ApiResult
+import com.example.leaderboard.HomeHighlights
+import com.example.leaderboard.LeaderboardRepository
 import com.example.ui.components.MascotProgressRing
 import com.example.ui.components.UpdateDownloadIcon
 import com.example.ui.components.mascotMoodFor
@@ -132,15 +138,53 @@ fun DashboardScreen(
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
 
+    val context = LocalContext.current
+    val app = context.applicationContext as ScrollApplication
+    val leaderboardRepo = app.leaderboardRepository
+
     val todayScroll by repository.getTodayScrollFlow().collectAsState(initial = DailyScroll(""))
     val allScrolls by repository.allDailyScrolls.collectAsState(initial = emptyList())
     val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
     val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = true)
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
     val userAvatarUri by repository.preferencesManager.userAvatarUriFlow.collectAsState(initial = "")
+    val leaderboardJoined by repository.preferencesManager.leaderboardJoinedFlow.collectAsState(initial = false)
 
     var showProfileDialog by remember { mutableStateOf(false) }
     var showLockSheet by remember { mutableStateOf(false) }
+
+    var homeHighlights by remember { mutableStateOf<HomeHighlights?>(null) }
+    var highlightsLoading by remember { mutableStateOf(false) }
+    var highlightsOffline by remember { mutableStateOf(false) }
+
+    LaunchedEffect(leaderboardJoined) {
+        val cached = leaderboardRepo.getCachedHomeHighlights()
+        if (cached != null) {
+            homeHighlights = cached
+        }
+        if (!leaderboardJoined) {
+            highlightsLoading = false
+            highlightsOffline = false
+            return@LaunchedEffect
+        }
+        if (cached == null) {
+            highlightsLoading = true
+        }
+        val (snapshot, result) = leaderboardRepo.fetchHomeHighlights(forceRefresh = false)
+        highlightsLoading = false
+        when (result) {
+            is ApiResult.Success -> {
+                homeHighlights = result.data
+                highlightsOffline = false
+            }
+            is ApiResult.Error -> {
+                if (snapshot != null) {
+                    homeHighlights = snapshot
+                }
+                highlightsOffline = result.code == ApiErrorCode.NETWORK
+            }
+        }
+    }
 
     var isLoading by remember { mutableStateOf(true) }
     LaunchedEffect(todayScroll, allScrolls) {
@@ -412,23 +456,48 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val topDoom = homeHighlights?.topDoomscroller
+                    val topChamp = homeHighlights?.topChampion
+                    val bannerTitle = when {
+                        !leaderboardJoined -> "Join the weekly leaderboard"
+                        highlightsLoading && homeHighlights == null -> "Loading weekly leaders..."
+                        topDoom != null -> "${topDoom.displayName} • ${topDoom.total} reels"
+                        else -> "No reels logged this week"
+                    }
+                    val bannerSubtitle = when {
+                        !leaderboardJoined -> "Tap Podium to set your nickname & compete"
+                        highlightsLoading && homeHighlights == null -> "🏆 Champion: Fetching..."
+                        else -> {
+                            val champPart = if (topChamp != null) {
+                                "🏆 Champion: ${topChamp.displayName} • ${topChamp.total}"
+                            } else {
+                                "🏆 Champion: Qualifying..."
+                            }
+                            if (highlightsOffline) "$champPart • Offline" else champPart
+                        }
+                    }
+
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Weekly Battle 👑",
+                            text = "Weekly Doomscroller 👑",
                             style = MaterialTheme.typography.labelMedium,
                             color = GoldPrimary
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = "You're 2nd of 5 friends",
+                            text = bannerTitle,
                             style = MaterialTheme.typography.titleMedium,
-                            color = TextPureWhite
+                            color = TextPureWhite,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "14h left • Tap to challenge your squad",
+                            text = bannerSubtitle,
                             style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondaryWarm
+                            color = TextSecondaryWarm,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Spacer(modifier = Modifier.width(12.dp))
@@ -668,10 +737,12 @@ fun DashboardScreen(
     if (showProfileDialog) {
         var tempName by remember { mutableStateOf(userName) }
         var tempAvatar by remember { mutableStateOf(userAvatarUri) }
+        var profileNameError by remember { mutableStateOf<String?>(null) }
+        var isSavingProfile by remember { mutableStateOf(false) }
         val avatars = listOf("🧠", "🔥", "👑", "🛡️", "🦅", "🦊", "🦁", "🦉", "⚡", "😴")
 
         AlertDialog(
-            onDismissRequest = { showProfileDialog = false },
+            onDismissRequest = { if (!isSavingProfile) showProfileDialog = false },
             containerColor = WarmCardSurface,
             shape = RoundedCornerShape(28.dp),
             title = {
@@ -688,9 +759,15 @@ fun DashboardScreen(
                 ) {
                     OutlinedTextField(
                         value = tempName,
-                        onValueChange = { tempName = it },
+                        onValueChange = {
+                            if (!leaderboardJoined || it.length <= 16) {
+                                tempName = it
+                                profileNameError = null
+                            }
+                        },
                         label = { Text("Your name") },
                         singleLine = true,
+                        enabled = !isSavingProfile,
                         shape = RoundedCornerShape(16.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = GoldPrimary,
@@ -704,6 +781,14 @@ fun DashboardScreen(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    if (profileNameError != null) {
+                        Text(
+                            text = profileNameError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DangerCrimson
+                        )
+                    }
 
                     Text(
                         text = "Pick your vibe emoji",
@@ -743,19 +828,38 @@ fun DashboardScreen(
             },
             confirmButton = {
                 ScrolyPrimaryButton(
-                    text = "Save",
+                    text = if (isSavingProfile) "Saving..." else "Save",
+                    enabled = !isSavingProfile,
                     onClick = {
+                        if (leaderboardJoined && tempName.trim() != userName.trim()) {
+                            val localError = LeaderboardRepository.validateNickname(tempName)
+                            if (localError != null) {
+                                profileNameError = localError
+                                return@ScrolyPrimaryButton
+                            }
+                        }
+                        isSavingProfile = true
+                        profileNameError = null
                         coroutineScope.launch {
-                            repository.preferencesManager.setUserName(tempName)
                             repository.preferencesManager.setUserAvatarUri(tempAvatar)
-                            showProfileDialog = false
+                            when (val res = leaderboardRepo.changeDisplayName(tempName)) {
+                                is ApiResult.Success -> {
+                                    isSavingProfile = false
+                                    showProfileDialog = false
+                                }
+                                is ApiResult.Error -> {
+                                    isSavingProfile = false
+                                    tempName = userName
+                                    profileNameError = res.message
+                                }
+                            }
                         }
                     },
                     modifier = Modifier.testTag("profile_save_button")
                 )
             },
             dismissButton = {
-                TextButton(onClick = { showProfileDialog = false }) {
+                TextButton(onClick = { if (!isSavingProfile) showProfileDialog = false }) {
                     Text(
                         "Cancel",
                         style = MaterialTheme.typography.labelLarge,

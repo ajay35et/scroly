@@ -103,6 +103,9 @@ class MainActivity : ComponentActivity() {
         UpdateManager.init(applicationContext)
         UpdateManager.checkForUpdate()
 
+        // Trigger daily leaderboard heartbeat / dirty upload check
+        (application as ScrollApplication).leaderboardSyncManager.onAppOrServiceStarted()
+
         setContent {
             MyApplicationTheme {
                 val repository = (application as ScrollApplication).repository

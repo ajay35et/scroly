@@ -105,6 +105,7 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
         setupOverlay()
         startActiveTimer()
+        (application as ScrollApplication).leaderboardSyncManager.onAppOrServiceStarted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

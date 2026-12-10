@@ -47,9 +47,22 @@ jobs:
           KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
+          : > .env
+          if [ -n "$SUPABASE_URL" ]; then
+            printf 'SUPABASE_URL=%s\n' "$SUPABASE_URL" >> .env
+          fi
+          if [ -n "$SUPABASE_ANON_KEY" ]; then
+            printf 'SUPABASE_ANON_KEY=%s\n' "$SUPABASE_ANON_KEY" >> .env
+          fi
           chmod +x gradlew
           ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Clean up sensitive build files
+        if: always()
+        run: rm -f .env "$RUNNER_TEMP/release.jks"
 
       - name: Attach APK to the release
         env:

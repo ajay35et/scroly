@@ -34,6 +34,8 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Settings
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Vibration
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -69,8 +72,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.ScrollApplication
 import com.example.data.DailyScroll
 import com.example.data.ScrollRepository
+import com.example.leaderboard.ApiResult
+import com.example.leaderboard.LeaderboardRepository
 import com.example.ui.components.HomeWidgetPreviewPair
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.GlassStrokeMedium
@@ -191,9 +197,24 @@ private fun AccountPreferencesContent(
     val notificationsEnabled by repository.preferencesManager.notificationsEnabledFlow.collectAsState(initial = true)
     val vibrationsEnabled by repository.preferencesManager.vibrationsEnabledFlow.collectAsState(initial = true)
     val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = 0.85f)
+    val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
+    val leaderboardJoined by repository.preferencesManager.leaderboardJoinedFlow.collectAsState(initial = false)
+    val leaderboardEnabled by repository.preferencesManager.leaderboardEnabledFlow.collectAsState(initial = true)
+
+    val app = context.applicationContext as ScrollApplication
+    val leaderboardRepo = app.leaderboardRepository
+    val syncManager = app.leaderboardSyncManager
 
     var importText by remember { mutableStateOf("") }
     var showImportDialog by remember { mutableStateOf(false) }
+
+    var showEditNicknameDialog by remember { mutableStateOf(false) }
+    var tempNickname by remember { mutableStateOf(userName) }
+    var nicknameError by remember { mutableStateOf<String?>(null) }
+    var isUpdatingNickname by remember { mutableStateOf(false) }
+
+    var showDeleteLeaderboardDialog by remember { mutableStateOf(false) }
+    var isDeletingLeaderboard by remember { mutableStateOf(false) }
 
     var isAccessibilityActive by remember { mutableStateOf(false) }
     var isOverlayActive by remember { mutableStateOf(false) }
@@ -243,6 +264,117 @@ private fun AccountPreferencesContent(
                     streak = currentStreak,
                     scene = MoodScene.MORNING
                 )
+            }
+
+            // Weekly Leaderboard Controls
+            Column {
+                SettingsGroupHeader("Weekly leaderboard")
+                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            ScrolyIconBadge(
+                                icon = Icons.Rounded.EmojiEvents,
+                                tint = GoldPrimary,
+                                size = 38.dp,
+                                iconSize = 19.dp,
+                                cornerRadius = 12.dp
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "Leaderboard nickname",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = TextWarmWhite
+                                )
+                                Text(
+                                    text = if (leaderboardJoined) "$userName • changeable every 7 days" else userName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextWarmGrey
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(GoldPrimary.copy(alpha = 0.16f))
+                                .border(1.dp, GoldPrimary.copy(alpha = 0.4f), CircleShape)
+                                .testTag("settings_edit_nickname_button")
+                                .clickable {
+                                    tempNickname = userName
+                                    nicknameError = null
+                                    showEditNicknameDialog = true
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                androidx.compose.material3.Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Edit nickname",
+                                    tint = GoldPrimary,
+                                    modifier = Modifier.width(14.dp)
+                                )
+                                Text(
+                                    text = "Edit",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = GoldPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 12.dp))
+
+                    SettingsSwitchRow(
+                        title = "Show me on leaderboard",
+                        subtitle = "Share weekly reel counts in Champion & Doomscroller boards.",
+                        checked = leaderboardEnabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                when (val res = leaderboardRepo.setLeaderboardVisibility(enabled)) {
+                                    is ApiResult.Success -> {
+                                        Toast.makeText(
+                                            context,
+                                            if (enabled) "Visible on weekly leaderboard" else "Hidden from weekly leaderboard",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    is ApiResult.Error -> {
+                                        Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
+                        icon = Icons.Rounded.Visibility,
+                        paddingValues = PaddingValues(0.dp)
+                    )
+
+                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 14.dp))
+
+                    ScrolyDangerButton(
+                        text = if (isDeletingLeaderboard) "Deleting..." else "Delete my leaderboard data",
+                        icon = Icons.Rounded.DeleteOutline,
+                        onClick = {
+                            if (!isDeletingLeaderboard) {
+                                showDeleteLeaderboardDialog = true
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("delete_leaderboard_data_button")
+                    )
+                }
             }
 
             // 1. Daily Limit Config
@@ -774,6 +906,166 @@ private fun AccountPreferencesContent(
             },
             dismissButton = {
                 TextButton(onClick = { showImportDialog = false }) {
+                    Text("Cancel", style = MaterialTheme.typography.labelLarge, color = TextWarmGrey)
+                }
+            }
+        )
+    }
+
+    if (showEditNicknameDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!isUpdatingNickname) showEditNicknameDialog = false
+            },
+            containerColor = WarmCardSurface,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text(
+                    text = "Leaderboard nickname",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextWarmWhite
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (leaderboardJoined) {
+                            "2–16 characters (letters, numbers, spaces, _). You can change your nickname once every 7 days."
+                        } else {
+                            "Enter your display name."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondaryWarm
+                    )
+                    OutlinedTextField(
+                        value = tempNickname,
+                        onValueChange = { next ->
+                            if (next.length <= 16) {
+                                tempNickname = next
+                                nicknameError = null
+                            }
+                        },
+                        label = { Text("Nickname") },
+                        singleLine = true,
+                        enabled = !isUpdatingNickname,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = GoldPrimary,
+                            unfocusedBorderColor = GlassStrokeMedium,
+                            focusedLabelColor = GoldPrimary,
+                            unfocusedLabelColor = TextWarmGrey,
+                            focusedTextColor = TextWarmWhite,
+                            unfocusedTextColor = TextWarmWhite,
+                            focusedContainerColor = WarmCardSubtle,
+                            unfocusedContainerColor = WarmCardSubtle
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_nickname_input")
+                    )
+                    if (nicknameError != null) {
+                        Text(
+                            text = nicknameError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DangerCrimson
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                ScrolyPrimaryButton(
+                    text = if (isUpdatingNickname) "Saving..." else "Save",
+                    enabled = !isUpdatingNickname,
+                    onClick = {
+                        if (leaderboardJoined) {
+                            val localError = LeaderboardRepository.validateNickname(tempNickname)
+                            if (localError != null) {
+                                nicknameError = localError
+                                return@ScrolyPrimaryButton
+                            }
+                        }
+                        isUpdatingNickname = true
+                        nicknameError = null
+                        scope.launch {
+                            when (val res = leaderboardRepo.changeDisplayName(tempNickname)) {
+                                is ApiResult.Success -> {
+                                    isUpdatingNickname = false
+                                    showEditNicknameDialog = false
+                                    Toast.makeText(context, "Nickname updated!", Toast.LENGTH_SHORT).show()
+                                }
+                                is ApiResult.Error -> {
+                                    isUpdatingNickname = false
+                                    tempNickname = userName
+                                    nicknameError = res.message
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("settings_save_nickname_button")
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        if (!isUpdatingNickname) showEditNicknameDialog = false
+                    }
+                ) {
+                    Text("Cancel", style = MaterialTheme.typography.labelLarge, color = TextWarmGrey)
+                }
+            }
+        )
+    }
+
+    if (showDeleteLeaderboardDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!isDeletingLeaderboard) showDeleteLeaderboardDialog = false
+            },
+            containerColor = WarmCardSurface,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text(
+                    text = "Delete leaderboard data?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextWarmWhite
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes your profile and weekly scores from the online leaderboard. Your local phone stats stay untouched.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondaryWarm
+                )
+            },
+            confirmButton = {
+                ScrolyDangerButton(
+                    text = if (isDeletingLeaderboard) "Deleting..." else "Delete",
+                    onClick = {
+                        if (isDeletingLeaderboard) return@ScrolyDangerButton
+                        isDeletingLeaderboard = true
+                        scope.launch {
+                            when (val res = leaderboardRepo.deleteMyLeaderboardData(syncManager)) {
+                                is ApiResult.Success -> {
+                                    isDeletingLeaderboard = false
+                                    showDeleteLeaderboardDialog = false
+                                    Toast.makeText(context, "Leaderboard data deleted.", Toast.LENGTH_SHORT).show()
+                                }
+                                is ApiResult.Error -> {
+                                    isDeletingLeaderboard = false
+                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_delete_leaderboard_button")
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        if (!isDeletingLeaderboard) showDeleteLeaderboardDialog = false
+                    }
+                ) {
                     Text("Cancel", style = MaterialTheme.typography.labelLarge, color = TextWarmGrey)
                 }
             }
