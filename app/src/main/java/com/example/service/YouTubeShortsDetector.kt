@@ -117,7 +117,8 @@ data class YtShortIdentity(
     val channel: String,
     val titlePart: String,
     val handleTopFrac: Float? = null,
-    val captionDroppedReason: String? = null
+    val captionDroppedReason: String? = null,
+    val handleSource: String = ""
 ) {
     val isEmpty: Boolean
         get() = channel.isEmpty()
@@ -134,7 +135,8 @@ data class YtShortIdentity(
         channel = channel,
         titlePart = "",
         handleTopFrac = handleTopFrac,
-        captionDroppedReason = captionDroppedReason ?: "handle_only"
+        captionDroppedReason = captionDroppedReason ?: "handle_only",
+        handleSource = handleSource
     )
 
     fun captionStatusLabel(): String {
@@ -164,6 +166,7 @@ data class YtShortsLayoutSnapshot(
 object YouTubeShortsDetector {
 
     private val GO_TO_CHANNEL_REGEX = Regex("""go\s+to\s+channel\s+(@[^\s,]+)""", RegexOption.IGNORE_CASE)
+    private val SUBSCRIBE_TO_REGEX = Regex("""subscribe\s+to\s+(@[^\s,]+)""", RegexOption.IGNORE_CASE)
     private val HASHTAG_REGEX = Regex("""#[^\s#]+""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val PURE_NUMBER_REGEX = Regex("""^[\d.,\s]+[kmb]?$""", RegexOption.IGNORE_CASE)
@@ -174,6 +177,7 @@ object YouTubeShortsDetector {
         val topFrac: Float,
         val rightFrac: Float,
         val bottomFrac: Float,
+        val isClickable: Boolean,
         val className: String,
         val viewId: String,
         val text: String,
@@ -224,7 +228,7 @@ object YouTubeShortsDetector {
             YtShortIdentity("", "")
         }
 
-        val debugReason = when {
+        val baseReason = when {
             hasVisibleEditText[0] -> "visible EditText (search/comment input)"
             hasReelRecycler[0] && rightColumn.matched ->
                 "Shorts matched (reel_recycler + right column: ${rightColumn.detectedOrderLabel})"
@@ -234,6 +238,11 @@ object YouTubeShortsDetector {
                 "Shorts matched (right column fallback: ${rightColumn.detectedOrderLabel})"
             else ->
                 "missing reel_recycler & ${rightColumn.reason}"
+        }
+        val debugReason = if (isShortsLayout && identity.handleSource.isNotEmpty()) {
+            "$baseReason | handleSource=${identity.handleSource}"
+        } else {
+            baseReason
         }
 
         return YtShortsLayoutSnapshot(
@@ -269,6 +278,7 @@ object YouTubeShortsDetector {
         lines.add(
             "ytSettledIdentity: key=${snapshot.identity.normalizedKey()} | " +
                 "handle=${snapshot.identity.channel.ifEmpty { "NONE" }} | " +
+                "handleSource=${snapshot.identity.handleSource.ifEmpty { "none" }} | " +
                 "handleTopFrac=${snapshot.identity.formatTopFrac()} | " +
                 "caption='${snapshot.identity.titlePart}'"
         )
@@ -429,14 +439,14 @@ object YouTubeShortsDetector {
                         )
                     }
 
-                    // PROBLEM D: Collect settled bottom-left clickable nodes ONLY when:
-                    // visible=true, bounds completely inside screen, leftFrac < 0.50, topFrac in 0.75..0.95
-                    if (clickable &&
-                        completelyOnScreen &&
+                    // Collect settled bottom-left nodes when visible, completely inside screen,
+                    // leftFrac < 0.50, topFrac in 0.75..0.95, and either clickable OR handle-like text.
+                    if (completelyOnScreen &&
                         leftFrac < YouTubeShortsConfig.IDENTITY_MAX_LEFT_FRAC &&
                         topFrac >= YouTubeShortsConfig.IDENTITY_MIN_TOP_FRAC &&
                         topFrac <= YouTubeShortsConfig.IDENTITY_MAX_TOP_FRAC &&
-                        (desc.isNotEmpty() || text.isNotEmpty())
+                        (desc.isNotEmpty() || text.isNotEmpty()) &&
+                        (clickable || isHandleCandidateText(desc, text))
                     ) {
                         settledBottomLeftNodes.add(
                             SettledBottomLeftNode(
@@ -444,6 +454,7 @@ object YouTubeShortsDetector {
                                 topFrac = topFrac,
                                 rightFrac = rightFrac,
                                 bottomFrac = bottomFrac,
+                                isClickable = clickable,
                                 className = cls,
                                 viewId = viewId,
                                 text = text,
@@ -845,24 +856,37 @@ object YouTubeShortsDetector {
     // PROBLEM D: STRICT SETTLED-ZONE IDENTITY EXTRACTION
     // =========================================================================
 
+    private fun isHandleCandidateText(desc: String, text: String): Boolean {
+        return desc.startsWith("@") ||
+            text.startsWith("@") ||
+            GO_TO_CHANNEL_REGEX.containsMatchIn(desc) ||
+            GO_TO_CHANNEL_REGEX.containsMatchIn(text) ||
+            SUBSCRIBE_TO_REGEX.containsMatchIn(desc) ||
+            SUBSCRIBE_TO_REGEX.containsMatchIn(text)
+    }
+
     /**
-     * Extracts YouTube Short identity ONLY from visible, fully on-screen, clickable nodes
+     * Extracts YouTube Short identity from visible, fully on-screen nodes
      * in the settled bottom-left zone (leftFrac < 0.50, topFrac in 0.75..0.95).
      *
-     * - Handle: clickable Button with contentDescription starting with "@"
-     *           (backup: extract @name from "Go to channel @name").
-     * - Caption: clickable View in the same zone with long contentDescription
-     *            (hashtags stripped, first ~40 chars).
-     * - Ignores: "Subscribe to ...", "Join this channel", "Auto-dubbed", numeric labels.
+     * Handle priority (lower number wins; ties broken by proximity to topFrac = 0.83):
+     * 1. Button with contentDescription starting with "@" ("button")
+     * 2/3. "Go to channel @name" (Button = 2, non-Button = 3) ("go_to_channel")
+     * 4. Non-Button node (e.g., ViewGroup/TextView) with desc or text starting with "@" ("plain_text")
+     * 5. Button with text starting with "@" ("button")
+     * 6. "Subscribe to @name" fallback ("subscribe_btn")
+     *
+     * Caption uses clickable nodes only, filtering out subscribe/join/auto-dubbed/seekbar/music/numeric labels.
      */
     private fun extractSettledIdentity(nodes: List<SettledBottomLeftNode>): YtShortIdentity {
         if (nodes.isEmpty()) {
             return YtShortIdentity(channel = "", titlePart = "", handleTopFrac = null)
         }
 
-        // 1. Find channel handle
+        // 1. Find channel handle (do NOT apply caption ignore filtering here so "Subscribe to @..." works as fallback)
         var chosenHandleNode: SettledBottomLeftNode? = null
         var chosenHandle = ""
+        var chosenHandleSource = ""
         var bestHandlePriority = Int.MAX_VALUE
 
         for (node in nodes) {
@@ -870,32 +894,70 @@ object YouTubeShortsDetector {
             val text = node.text.trim()
             val isButton = node.className.contains("Button", ignoreCase = true)
 
-            if (desc.isNotEmpty() && isIgnoredBottomLeftLabel(desc)) continue
-            if (desc.isEmpty() && isIgnoredBottomLeftLabel(text)) continue
-
             var candidateHandle: String? = null
+            var candidateSource = ""
             var priority = Int.MAX_VALUE
 
-            // Primary: clickable Button whose contentDescription starts with "@"
+            // Priority 1: Button whose contentDescription starts with "@"
             if (isButton && desc.startsWith("@")) {
                 candidateHandle = normalizeHandleToken(desc)
-                priority = 1
-            } else if (desc.isNotEmpty()) {
-                // Backup: "Go to channel @name"
-                val match = GO_TO_CHANNEL_REGEX.find(desc)
-                if (match != null) {
-                    candidateHandle = normalizeHandleToken(match.groupValues[1])
-                    priority = if (isButton) 2 else 3
-                } else if (desc.startsWith("@")) {
-                    candidateHandle = normalizeHandleToken(desc)
-                    priority = 4
+                if (candidateHandle.isNotEmpty()) {
+                    candidateSource = "button"
+                    priority = 1
                 }
             }
 
-            // Last-resort fallback if contentDescription is empty on a clickable Button with "@handle" text
-            if (candidateHandle == null && isButton && desc.isEmpty() && text.startsWith("@")) {
-                candidateHandle = normalizeHandleToken(text)
-                priority = 5
+            // Priority 2/3: "Go to channel @name"
+            if (candidateHandle.isNullOrEmpty()) {
+                val goToMatch = GO_TO_CHANNEL_REGEX.find(desc) ?: GO_TO_CHANNEL_REGEX.find(text)
+                if (goToMatch != null) {
+                    val token = normalizeHandleToken(goToMatch.groupValues[1])
+                    if (token.isNotEmpty()) {
+                        candidateHandle = token
+                        candidateSource = "go_to_channel"
+                        priority = if (isButton) 2 else 3
+                    }
+                }
+            }
+
+            // Priority 4: Any non-Button node (including non-clickable ViewGroup) with desc or text starting with "@"
+            if (candidateHandle.isNullOrEmpty() && !isButton) {
+                val rawAt = when {
+                    desc.startsWith("@") -> desc
+                    text.startsWith("@") -> text
+                    else -> ""
+                }
+                if (rawAt.isNotEmpty()) {
+                    val token = normalizeHandleToken(rawAt)
+                    if (token.isNotEmpty()) {
+                        candidateHandle = token
+                        candidateSource = "plain_text"
+                        priority = 4
+                    }
+                }
+            }
+
+            // Priority 5: Button whose text starts with "@"
+            if (candidateHandle.isNullOrEmpty() && isButton && text.startsWith("@")) {
+                val token = normalizeHandleToken(text)
+                if (token.isNotEmpty()) {
+                    candidateHandle = token
+                    candidateSource = "button"
+                    priority = 5
+                }
+            }
+
+            // Priority 6: Fallback "Subscribe to @name."
+            if (candidateHandle.isNullOrEmpty()) {
+                val subMatch = SUBSCRIBE_TO_REGEX.find(desc) ?: SUBSCRIBE_TO_REGEX.find(text)
+                if (subMatch != null) {
+                    val token = normalizeHandleToken(subMatch.groupValues[1])
+                    if (token.isNotEmpty()) {
+                        candidateHandle = token
+                        candidateSource = "subscribe_btn"
+                        priority = 6
+                    }
+                }
             }
 
             if (!candidateHandle.isNullOrEmpty()) {
@@ -905,6 +967,7 @@ object YouTubeShortsDetector {
                 if (isBetter) {
                     bestHandlePriority = priority
                     chosenHandle = candidateHandle
+                    chosenHandleSource = candidateSource
                     chosenHandleNode = node
                 }
             }
@@ -921,11 +984,16 @@ object YouTubeShortsDetector {
         var lastDropReason: String? = null
         for (node in nodes) {
             if (node === chosenHandleNode) continue
+            if (!node.isClickable) continue
 
             val raw = node.contentDesc.trim().ifEmpty { node.text.trim() }
             if (raw.isEmpty()) continue
             if (raw.startsWith("@")) continue
             if (GO_TO_CHANNEL_REGEX.containsMatchIn(raw)) continue
+            if (SUBSCRIBE_TO_REGEX.containsMatchIn(raw)) {
+                lastDropReason = "subscribe"
+                continue
+            }
 
             val dropReason = captionDropReason(raw)
             if (dropReason != null) {
@@ -956,7 +1024,8 @@ object YouTubeShortsDetector {
             channel = chosenHandle,
             titlePart = captionPrefix,
             handleTopFrac = chosenHandleNode?.topFrac,
-            captionDroppedReason = if (captionPrefix.isEmpty()) (lastDropReason ?: "none") else null
+            captionDroppedReason = if (captionPrefix.isEmpty()) (lastDropReason ?: "none") else null,
+            handleSource = chosenHandleSource
         )
     }
 
@@ -965,7 +1034,9 @@ object YouTubeShortsDetector {
             .substringBefore(" ")
             .substringBefore(",")
             .substringBefore("\n")
+            .substringBefore("\t")
             .trim()
+            .trimEnd('.', ',', ';', ':')
             .lowercase(Locale.US)
         return if (token.startsWith("@") && token.length > 1) {
             token.take(40)
@@ -1014,25 +1085,6 @@ object YouTubeShortsDetector {
             return "ui_action"
         }
         return null
-    }
-
-    private fun isIgnoredBottomLeftLabel(raw: String): Boolean {
-        val clean = raw.trim().lowercase(Locale.US)
-        if (clean.isEmpty()) return true
-        if (clean.contains("subscribe")) return true
-        if (clean.contains("join this channel")) return true
-        if (clean.contains("auto-dubbed")) return true
-        if (clean.contains("sponsored")) return true
-        if (clean.contains("minute") && clean.contains("second")) return true
-        if (raw.contains(" · ")) return true
-        if (PURE_NUMBER_REGEX.matches(clean) || TIMESTAMP_REGEX.matches(clean)) return true
-        return clean == "join" ||
-            clean == "shorts" ||
-            clean == "remix" ||
-            clean == "share" ||
-            clean == "save" ||
-            clean == "like" ||
-            clean == "dislike"
     }
 
     private fun emptyRightColumnAnalysis(reason: String): YtRightColumnAnalysis {
