@@ -3,6 +3,7 @@ package com.example.leaderboard
 import android.content.Context
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.Log
 import com.example.data.DailyScroll
 import com.example.data.PreferencesManager
 import com.example.data.ScrollRepository
@@ -50,10 +51,13 @@ class LeaderboardSyncManager(
     private var observerStarted = false
     private var idleUploadJob: Job? = null
     private var continuousUploadJob: Job? = null
+    private var rateLimitRetryJob: Job? = null
 
     companion object {
+        private const val TAG = "LeaderboardSync"
         private const val IDLE_DELAY_MS = 30_000L
-        private const val CONTINUOUS_CAP_MS = 5 * 60_000L
+        private const val CONTINUOUS_CAP_MS = 30 * 60_000L
+        private const val RATE_LIMIT_RETRY_MS = 61_000L
         private const val BASE_BACKOFF_MS = 30_000L
         private const val MAX_BACKOFF_MS = 15 * 60_000L
     }
@@ -83,9 +87,12 @@ class LeaderboardSyncManager(
 
     fun onAppOrServiceStarted() {
         scope.launch {
-            sendDailyHeartbeatIfNeeded()
+            if (!isUploadEligible()) return@launch
+            ensureDirtyIfLocalAhead()
             if (isDirty) {
                 uploadIfNeeded(ignoreBackoff = false)
+            } else {
+                sendDailyHeartbeatIfNeeded()
             }
         }
     }
@@ -101,6 +108,8 @@ class LeaderboardSyncManager(
     }
 
     suspend fun syncBeforeLeaderboardOpen() {
+        if (!isUploadEligible()) return
+        ensureDirtyIfLocalAhead()
         if (isDirty) {
             uploadIfNeeded(ignoreBackoff = true)
         } else {
@@ -111,6 +120,8 @@ class LeaderboardSyncManager(
     fun resetState() {
         idleUploadJob?.cancel()
         continuousUploadJob?.cancel()
+        rateLimitRetryJob?.cancel()
+        rateLimitRetryJob = null
         isDirty = false
         firstDirtyAtMs = 0L
         lastUploadAttemptAtMs = 0L
@@ -134,7 +145,7 @@ class LeaderboardSyncManager(
             uploadIfNeeded(ignoreBackoff = false)
         }
 
-        // Trigger (2): Upload after 5 minutes of continuous scrolling
+        // Trigger (2): Upload after 30 minutes of continuous scrolling
         val lastUploadAt = preferencesManager.lastLeaderboardUploadAtFlow.first().coerceAtLeast(firstDirtyAtMs)
         if (now - lastUploadAt >= CONTINUOUS_CAP_MS) {
             uploadIfNeeded(ignoreBackoff = false)
@@ -149,31 +160,36 @@ class LeaderboardSyncManager(
         }
     }
 
+    private suspend fun ensureDirtyIfLocalAhead() {
+        val todayScroll = scrollRepository.getTodayScrollFlow().first()
+        val lastUploadedDate = preferencesManager.lastUploadedDateFlow.first()
+        val lastUploadedTotal = preferencesManager.lastUploadedTotalFlow.first()
+        val effectiveLastTotal = if (lastUploadedDate == todayScroll.date) lastUploadedTotal else 0
+        if (todayScroll.total > effectiveLastTotal) {
+            isDirty = true
+            if (firstDirtyAtMs == 0L) {
+                firstDirtyAtMs = System.currentTimeMillis()
+            }
+        }
+    }
+
     private suspend fun sendDailyHeartbeatIfNeeded() {
         if (!isUploadEligible()) return
         val todayIst = currentIstDateString()
         val lastHeartbeatDay = preferencesManager.lastHeartbeatDayFlow.first()
         if (lastHeartbeatDay == todayIst) return
 
-        val todayScroll = scrollRepository.getTodayScrollFlow().first()
-        val trackingActive = isAccessibilityEnabled(context)
-        val result = uploadMutex.withLock {
-            leaderboardRepository.submitCount(
+        uploadMutex.withLock {
+            val todayScroll = scrollRepository.getTodayScrollFlow().first()
+            val trackingActive = isAccessibilityEnabled(context)
+            val result = leaderboardRepository.submitCount(
                 total = todayScroll.total,
                 instagram = todayScroll.instagram,
                 youtube = todayScroll.youtube,
                 facebook = todayScroll.facebook,
                 trackingActive = trackingActive
             )
-        }
-
-        if (result is ApiResult.Success) {
-            preferencesManager.setLastHeartbeatDay(todayIst)
-            preferencesManager.setLastLeaderboardUploadAt(System.currentTimeMillis())
-            isDirty = false
-            firstDirtyAtMs = 0L
-            consecutiveFailures = 0
-            nextRetryAllowedAtMs = 0L
+            handleSubmitResult(result = result, todayScroll = todayScroll, todayIst = todayIst)
         }
     }
 
@@ -199,25 +215,70 @@ class LeaderboardSyncManager(
                 facebook = todayScroll.facebook,
                 trackingActive = trackingActive
             )
+            handleSubmitResult(
+                result = result,
+                todayScroll = todayScroll,
+                todayIst = currentIstDateString()
+            )
+        }
+    }
 
-            when (result) {
-                is ApiResult.Success -> {
-                    val finishedAt = System.currentTimeMillis()
-                    isDirty = false
-                    firstDirtyAtMs = 0L
-                    consecutiveFailures = 0
-                    nextRetryAllowedAtMs = 0L
-                    continuousUploadJob?.cancel()
-                    preferencesManager.setLastLeaderboardUploadAt(finishedAt)
-                    preferencesManager.setLastHeartbeatDay(currentIstDateString())
+    private suspend fun handleSubmitResult(
+        result: ApiResult<SubmitCountStatus>,
+        todayScroll: DailyScroll,
+        todayIst: String
+    ) {
+        when (result) {
+            is ApiResult.Success -> {
+                when (val status = result.data) {
+                    is SubmitCountStatus.Stored -> {
+                        val finishedAt = System.currentTimeMillis()
+                        isDirty = false
+                        firstDirtyAtMs = 0L
+                        consecutiveFailures = 0
+                        nextRetryAllowedAtMs = 0L
+                        continuousUploadJob?.cancel()
+                        rateLimitRetryJob?.cancel()
+                        rateLimitRetryJob = null
+                        preferencesManager.setLastLeaderboardUploadAt(finishedAt)
+                        preferencesManager.setLastHeartbeatDay(todayIst)
+                        preferencesManager.setLastUploadedScore(todayScroll.date, todayScroll.total)
+                        Log.i(TAG, "leaderboard upload: stored (total=${todayScroll.total})")
+                    }
+                    is SubmitCountStatus.NotStored -> {
+                        isDirty = true
+                        if (firstDirtyAtMs == 0L) {
+                            firstDirtyAtMs = System.currentTimeMillis()
+                        }
+                        // Do NOT update lastLeaderboardUploadAt, lastUploadedTotal, or consecutiveFailures
+                        nextRetryAllowedAtMs = System.currentTimeMillis() + RATE_LIMIT_RETRY_MS - 500L
+                        scheduleRateLimitRetry()
+                        val suffix = if (status.reason == "rate_limited") "" else " [${status.reason}]"
+                        Log.i(TAG, "leaderboard upload: rate_limited (total=${todayScroll.total})$suffix")
+                    }
                 }
-                is ApiResult.Error -> {
-                    consecutiveFailures += 1
-                    val exponent = (consecutiveFailures - 1).coerceIn(0, 5)
-                    val backoffMs = min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L shl exponent))
-                    nextRetryAllowedAtMs = System.currentTimeMillis() + backoffMs
-                    // Keep isDirty = true so the next trigger retries after backoff
-                }
+            }
+            is ApiResult.Error -> {
+                consecutiveFailures += 1
+                val exponent = (consecutiveFailures - 1).coerceIn(0, 5)
+                val backoffMs = min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L shl exponent))
+                nextRetryAllowedAtMs = System.currentTimeMillis() + backoffMs
+                // Keep isDirty = true so the next trigger retries after backoff
+                Log.w(
+                    TAG,
+                    "leaderboard upload: error (total=${todayScroll.total}) [${result.code}: ${result.message}]"
+                )
+            }
+        }
+    }
+
+    private fun scheduleRateLimitRetry() {
+        if (rateLimitRetryJob?.isActive == true) return
+        rateLimitRetryJob = scope.launch {
+            delay(RATE_LIMIT_RETRY_MS)
+            rateLimitRetryJob = null
+            if (isDirty) {
+                uploadIfNeeded(ignoreBackoff = false)
             }
         }
     }

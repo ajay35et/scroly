@@ -13,6 +13,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 @JsonClass(generateAdapter = true)
@@ -48,6 +51,29 @@ internal data class SupabaseErrorJson(
     val hint: String? = null
 )
 
+@JsonClass(generateAdapter = true)
+internal data class SubmitTodayCountRpcResponse(
+    val ok: Boolean = true,
+    val stored: Boolean = true,
+    val reason: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+internal data class GetWeekWinnersRpcBody(
+    @Json(name = "p_weeks_ago") val weeksAgo: Int = 1
+)
+
+@JsonClass(generateAdapter = true)
+internal data class DeleteMyDataRpcResponse(
+    val ok: Boolean = true,
+    @Json(name = "blocked_until") val blockedUntil: String? = null
+)
+
+sealed class SubmitCountStatus {
+    data object Stored : SubmitCountStatus()
+    data class NotStored(val reason: String) : SubmitCountStatus()
+}
+
 class LeaderboardApi(
     preferencesManager: PreferencesManager,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -63,10 +89,16 @@ class LeaderboardApi(
     private val setNameBodyAdapter = moshi.adapter(SetDisplayNameRpcBody::class.java)
     private val setEnabledBodyAdapter = moshi.adapter(SetLeaderboardEnabledRpcBody::class.java)
     private val submitCountBodyAdapter = moshi.adapter(SubmitTodayCountRpcBody::class.java)
+    private val submitCountResponseAdapter = moshi.adapter(SubmitTodayCountRpcResponse::class.java)
     private val getLeaderboardBodyAdapter = moshi.adapter(GetLeaderboardRpcBody::class.java)
+    private val getWeekWinnersBodyAdapter = moshi.adapter(GetWeekWinnersRpcBody::class.java)
+    private val deleteMyDataResponseAdapter = moshi.adapter(DeleteMyDataRpcResponse::class.java)
     private val errorAdapter = moshi.adapter(SupabaseErrorJson::class.java)
     private val leaderboardListAdapter = moshi.adapter<List<LeaderboardRow>>(
         Types.newParameterizedType(List::class.java, LeaderboardRow::class.java)
+    )
+    private val weekWinnersListAdapter = moshi.adapter<List<WeekWinnerRow>>(
+        Types.newParameterizedType(List::class.java, WeekWinnerRow::class.java)
     )
 
     suspend fun ensureSession(): ApiResult<AuthSession> = auth.ensureValidSession(false)
@@ -93,7 +125,7 @@ class LeaderboardApi(
         youtube: Int,
         facebook: Int,
         trackingActive: Boolean
-    ): ApiResult<Unit> {
+    ): ApiResult<SubmitCountStatus> {
         val body = submitCountBodyAdapter.toJson(
             SubmitTodayCountRpcBody(
                 total = total.coerceIn(0, 3000),
@@ -104,7 +136,23 @@ class LeaderboardApi(
             )
         )
         return when (val res = executeRpc("submit_today_count", body)) {
-            is ApiResult.Success -> ApiResult.Success(Unit)
+            is ApiResult.Success -> {
+                val parsed = try {
+                    if (res.data.isBlank()) null else submitCountResponseAdapter.fromJson(res.data)
+                } catch (_: Exception) {
+                    null
+                }
+                val status = when {
+                    parsed != null && !parsed.stored -> {
+                        SubmitCountStatus.NotStored(parsed.reason.orEmpty().ifBlank { "rate_limited" })
+                    }
+                    parsed == null && res.data.contains("\"stored\":false", ignoreCase = true) -> {
+                        SubmitCountStatus.NotStored("rate_limited")
+                    }
+                    else -> SubmitCountStatus.Stored
+                }
+                ApiResult.Success(status)
+            }
             is ApiResult.Error -> res
         }
     }
@@ -125,9 +173,33 @@ class LeaderboardApi(
         }
     }
 
-    suspend fun deleteMyData(): ApiResult<Unit> {
+    suspend fun getWeekWinners(weeksAgo: Int = 1): ApiResult<List<WeekWinnerRow>> {
+        val clamped = weeksAgo.coerceIn(1, 4)
+        val body = getWeekWinnersBodyAdapter.toJson(GetWeekWinnersRpcBody(clamped))
+        return when (val res = executeRpc("get_week_winners", body)) {
+            is ApiResult.Success -> {
+                try {
+                    val rows = weekWinnersListAdapter.fromJson(res.data).orEmpty()
+                    ApiResult.Success(rows)
+                } catch (_: Exception) {
+                    ApiResult.Error(ApiErrorCode.SERVER, "Unable to parse weekly winners.")
+                }
+            }
+            is ApiResult.Error -> res
+        }
+    }
+
+    suspend fun deleteMyData(): ApiResult<Long?> {
         return when (val res = executeRpc("delete_my_leaderboard_data", "{}")) {
-            is ApiResult.Success -> ApiResult.Success(Unit)
+            is ApiResult.Success -> {
+                val parsed = try {
+                    if (res.data.isBlank()) null else deleteMyDataResponseAdapter.fromJson(res.data)
+                } catch (_: Exception) {
+                    null
+                }
+                val blockedUntilSec = parsed?.blockedUntil?.let { parseIsoTimestampToEpochSec(it) }
+                ApiResult.Success(blockedUntilSec)
+            }
             is ApiResult.Error -> res
         }
     }
@@ -185,6 +257,16 @@ class LeaderboardApi(
                 }
                 val msg = parsedError?.message.orEmpty().ifBlank { raw }
 
+                if (msg.contains("REJOIN_BLOCKED", ignoreCase = true)) {
+                    val epochMatch = Regex("""REJOIN_BLOCKED\D*(\d+)""", RegexOption.IGNORE_CASE).find(msg)
+                    val blockedUntilSec = epochMatch?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    return@withContext ApiResult.Error(
+                        code = ApiErrorCode.REJOIN_BLOCKED,
+                        message = "Wait for next week's battle 🕒",
+                        blockedUntilEpochSec = blockedUntilSec
+                    )
+                }
+
                 if (msg.contains("NAME_COOLDOWN", ignoreCase = true)) {
                     val daysMatch = Regex("""NAME_COOLDOWN\D*(\d+)""", RegexOption.IGNORE_CASE).find(msg)
                     val days = daysMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(1) ?: 7
@@ -210,6 +292,26 @@ class LeaderboardApi(
             ApiResult.Error(ApiErrorCode.NETWORK, "No internet connection.")
         } catch (_: Exception) {
             ApiResult.Error(ApiErrorCode.UNKNOWN, "Unexpected network error.")
+        }
+    }
+
+    private fun parseIsoTimestampToEpochSec(raw: String): Long? {
+        val trimmed = raw.trim()
+        val match = Regex("""^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})$""")
+            .find(trimmed) ?: return null
+        val base = match.groupValues[1]
+        val rawOffset = match.groupValues[2]
+        val normalizedOffset = when {
+            rawOffset == "Z" -> "+0000"
+            rawOffset.contains(":") -> rawOffset.replace(":", "")
+            else -> rawOffset
+        }
+        return try {
+            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+            sdf.timeZone = TimeZone.getTimeZone("UTC")
+            sdf.parse("$base$normalizedOffset")?.time?.div(1000L)
+        } catch (_: Exception) {
+            null
         }
     }
 }

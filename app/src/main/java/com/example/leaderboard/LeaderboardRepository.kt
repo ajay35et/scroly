@@ -7,6 +7,10 @@ import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 
 class LeaderboardRepository(
     private val api: LeaderboardApi,
@@ -15,11 +19,13 @@ class LeaderboardRepository(
 ) {
     private val snapshotAdapter = moshi.adapter(LeaderboardSnapshot::class.java)
     private val highlightsAdapter = moshi.adapter(HomeHighlights::class.java)
+    private val lastWeekWinnersAdapter = moshi.adapter(LastWeekWinners::class.java)
 
     private val cacheMutex = Mutex()
     private val top5Cache = mutableMapOf<LeaderboardBoard, LeaderboardSnapshot>()
     private val full50Cache = mutableMapOf<LeaderboardBoard, LeaderboardSnapshot>()
     private var homeHighlightsCache: HomeHighlights? = null
+    private var lastWeekWinnersCache: LastWeekWinners? = null
 
     companion object {
         private const val FULL_50_CACHE_MS = 60_000L
@@ -50,6 +56,16 @@ class LeaderboardRepository(
         rawNickname: String,
         syncManager: LeaderboardSyncManager? = null
     ): ApiResult<String> {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val blockedUntil = preferencesManager.leaderboardRejoinBlockedUntilEpochSecFlow.first()
+        if (blockedUntil > nowSec) {
+            return ApiResult.Error(
+                code = ApiErrorCode.REJOIN_BLOCKED,
+                message = "Wait for next week's battle 🕒",
+                blockedUntilEpochSec = blockedUntil
+            )
+        }
+
         val trimmed = rawNickname.trim()
         validateNickname(trimmed)?.let { err ->
             return ApiResult.Error(ApiErrorCode.INVALID_NAME, err)
@@ -68,10 +84,17 @@ class LeaderboardRepository(
                 preferencesManager.setUserName(trimmed)
                 preferencesManager.setLeaderboardJoined(true)
                 preferencesManager.setLeaderboardEnabled(true)
+                preferencesManager.setLeaderboardRejoinBlockedUntilEpochSec(0L)
                 syncManager?.markDirtyAndUploadNow()
                 ApiResult.Success(trimmed)
             }
-            is ApiResult.Error -> nameRes
+            is ApiResult.Error -> {
+                if (nameRes.code == ApiErrorCode.REJOIN_BLOCKED) {
+                    val effectiveUntil = nameRes.blockedUntilEpochSec ?: nextMondayMidnightIstEpochSec()
+                    preferencesManager.setLeaderboardRejoinBlockedUntilEpochSec(effectiveUntil)
+                }
+                nameRes
+            }
         }
     }
 
@@ -122,6 +145,7 @@ class LeaderboardRepository(
 
     suspend fun deleteMyLeaderboardData(syncManager: LeaderboardSyncManager? = null): ApiResult<Unit> {
         val isJoined = preferencesManager.leaderboardJoinedFlow.first()
+        var blockedUntilSec: Long? = null
         if (isJoined && SupabaseConfig.isConfigured) {
             when (val res = api.deleteMyData()) {
                 is ApiResult.Error -> {
@@ -129,11 +153,16 @@ class LeaderboardRepository(
                         return res
                     }
                 }
-                is ApiResult.Success -> Unit
+                is ApiResult.Success -> {
+                    blockedUntilSec = res.data ?: nextMondayMidnightIstEpochSec()
+                }
             }
         }
         syncManager?.resetState()
         preferencesManager.clearAllLeaderboardData()
+        if (blockedUntilSec != null) {
+            preferencesManager.setLeaderboardRejoinBlockedUntilEpochSec(blockedUntilSec)
+        }
         invalidateInMemoryCaches()
         return ApiResult.Success(Unit)
     }
@@ -255,13 +284,67 @@ class LeaderboardRepository(
         return updated to ApiResult.Success(updated)
     }
 
+    suspend fun getCachedLastWeekWinners(): LastWeekWinners? {
+        cacheMutex.withLock {
+            lastWeekWinnersCache?.let { return it }
+        }
+        val raw = preferencesManager.getCachedJson(PreferencesManager.CACHE_LAST_WEEK_WINNERS) ?: return null
+        val parsed = try {
+            lastWeekWinnersAdapter.fromJson(raw)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        cacheMutex.withLock {
+            lastWeekWinnersCache = parsed
+        }
+        return parsed
+    }
+
+    suspend fun fetchLastWeekWinners(): LastWeekWinners? {
+        val isJoined = preferencesManager.leaderboardJoinedFlow.first()
+        if (!isJoined || !SupabaseConfig.isConfigured) {
+            return null
+        }
+
+        val expectedWeekStart = computeLastWeekStartIst()
+        val cached = getCachedLastWeekWinners()
+        if (cached != null && cached.weekStart == expectedWeekStart) {
+            return cached
+        }
+
+        return when (val res = api.getWeekWinners(weeksAgo = 1)) {
+            is ApiResult.Success -> {
+                val champ = res.data.firstOrNull { it.board.equals("champion", ignoreCase = true) }
+                val doom = res.data.firstOrNull { it.board.equals("doomscroller", ignoreCase = true) }
+                val resolvedWeekStart = res.data.firstOrNull()?.weekStart?.takeIf { it.isNotBlank() }
+                    ?: expectedWeekStart
+                val updated = LastWeekWinners(
+                    weekStart = resolvedWeekStart,
+                    champion = champ,
+                    doomscroller = doom,
+                    fetchedAtMs = System.currentTimeMillis()
+                )
+                cacheMutex.withLock { lastWeekWinnersCache = updated }
+                try {
+                    preferencesManager.saveCachedJson(
+                        PreferencesManager.CACHE_LAST_WEEK_WINNERS,
+                        lastWeekWinnersAdapter.toJson(updated)
+                    )
+                } catch (_: Exception) {
+                }
+                updated
+            }
+            is ApiResult.Error -> cached?.takeIf { it.weekStart == expectedWeekStart }
+        }
+    }
+
     suspend fun submitCount(
         total: Int,
         instagram: Int,
         youtube: Int,
         facebook: Int,
         trackingActive: Boolean
-    ): ApiResult<Unit> {
+    ): ApiResult<SubmitCountStatus> {
         return api.submitTodayCount(
             total = total,
             instagram = instagram,
@@ -276,7 +359,38 @@ class LeaderboardRepository(
             top5Cache.clear()
             full50Cache.clear()
             homeHighlightsCache = null
+            lastWeekWinnersCache = null
         }
+    }
+
+    private fun computeLastWeekStartIst(): String {
+        val tz = TimeZone.getTimeZone("Asia/Kolkata")
+        val cal = Calendar.getInstance(tz).apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            while (get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) {
+                add(Calendar.DAY_OF_MONTH, -1)
+            }
+            add(Calendar.DAY_OF_MONTH, -7)
+        }
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = tz }
+        return sdf.format(cal.time)
+    }
+
+    private fun nextMondayMidnightIstEpochSec(): Long {
+        val tz = TimeZone.getTimeZone("Asia/Kolkata")
+        val nextMonday = Calendar.getInstance(tz).apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            do {
+                add(Calendar.DAY_OF_MONTH, 1)
+            } while (get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY)
+        }
+        return nextMonday.timeInMillis / 1000L
     }
 
     private fun top5CacheKey(board: LeaderboardBoard): Preferences.Key<String> = when (board) {

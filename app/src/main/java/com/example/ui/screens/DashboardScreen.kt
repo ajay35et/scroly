@@ -84,9 +84,11 @@ import com.example.data.ScrollRepository
 import com.example.leaderboard.ApiErrorCode
 import com.example.leaderboard.ApiResult
 import com.example.leaderboard.HomeHighlights
+import com.example.leaderboard.LastWeekWinners
 import com.example.leaderboard.LeaderboardRepository
 import com.example.ui.components.MascotProgressRing
 import com.example.ui.components.UpdateDownloadIcon
+import com.example.ui.components.WeeklyResultsCard
 import com.example.ui.components.mascotMoodFor
 import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.BrainPink
@@ -149,6 +151,8 @@ fun DashboardScreen(
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
     val userAvatarUri by repository.preferencesManager.userAvatarUriFlow.collectAsState(initial = "")
     val leaderboardJoined by repository.preferencesManager.leaderboardJoinedFlow.collectAsState(initial = false)
+    val rejoinBlockedUntilSec by repository.preferencesManager.leaderboardRejoinBlockedUntilEpochSecFlow.collectAsState(initial = 0L)
+    val dismissedResultsWeekStart by repository.preferencesManager.dismissedResultsWeekStartFlow.collectAsState(initial = "")
 
     var showProfileDialog by remember { mutableStateOf(false) }
     var showLockSheet by remember { mutableStateOf(false) }
@@ -156,19 +160,40 @@ fun DashboardScreen(
     var homeHighlights by remember { mutableStateOf<HomeHighlights?>(null) }
     var highlightsLoading by remember { mutableStateOf(false) }
     var highlightsOffline by remember { mutableStateOf(false) }
+    var lastWeekWinners by remember { mutableStateOf<LastWeekWinners?>(null) }
+    var nowEpochSec by remember { mutableStateOf(System.currentTimeMillis() / 1000L) }
+
+    LaunchedEffect(rejoinBlockedUntilSec) {
+        nowEpochSec = System.currentTimeMillis() / 1000L
+        while (rejoinBlockedUntilSec > nowEpochSec) {
+            delay(30_000L)
+            nowEpochSec = System.currentTimeMillis() / 1000L
+        }
+    }
 
     LaunchedEffect(leaderboardJoined) {
         val cached = leaderboardRepo.getCachedHomeHighlights()
         if (cached != null) {
             homeHighlights = cached
         }
+        val cachedWinners = leaderboardRepo.getCachedLastWeekWinners()
+        if (cachedWinners != null) {
+            lastWeekWinners = cachedWinners
+        }
         if (!leaderboardJoined) {
             highlightsLoading = false
             highlightsOffline = false
+            lastWeekWinners = null
             return@LaunchedEffect
         }
         if (cached == null) {
             highlightsLoading = true
+        }
+        launch {
+            val fetchedWinners = leaderboardRepo.fetchLastWeekWinners()
+            if (fetchedWinners != null) {
+                lastWeekWinners = fetchedWinners
+            }
         }
         val (snapshot, result) = leaderboardRepo.fetchHomeHighlights(forceRefresh = false)
         highlightsLoading = false
@@ -440,6 +465,22 @@ fun DashboardScreen(
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            val visibleWinners = lastWeekWinners?.takeIf {
+                leaderboardJoined &&
+                    it.doomscroller != null &&
+                    dismissedResultsWeekStart != it.weekStart
+            }
+            if (visibleWinners != null) {
+                WeeklyResultsCard(
+                    winners = visibleWinners,
+                    onDismiss = {
+                        coroutineScope.launch {
+                            repository.preferencesManager.setDismissedResultsWeekStart(visibleWinners.weekStart)
+                        }
+                    }
+                )
+            }
+
             // 1. Friend Battle / Podium Entry Banner (Plum -> Magenta gradient)
             Box(
                 modifier = Modifier
@@ -458,6 +499,7 @@ fun DashboardScreen(
                 ) {
                     val topDoom = homeHighlights?.topDoomscroller
                     val topChamp = homeHighlights?.topChampion
+                    val isRejoinBlocked = !leaderboardJoined && rejoinBlockedUntilSec > nowEpochSec
                     val bannerTitle = when {
                         !leaderboardJoined -> "Join the weekly leaderboard"
                         highlightsLoading && homeHighlights == null -> "Loading weekly leaders..."
@@ -465,6 +507,7 @@ fun DashboardScreen(
                         else -> "No reels logged this week"
                     }
                     val bannerSubtitle = when {
+                        isRejoinBlocked -> "Wait for next week's battle"
                         !leaderboardJoined -> "Tap Podium to set your nickname & compete"
                         highlightsLoading && homeHighlights == null -> "🏆 Champion: Fetching..."
                         else -> {

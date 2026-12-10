@@ -48,6 +48,10 @@ class PreferencesManager(private val context: Context) {
         val LEADERBOARD_ENABLED = booleanPreferencesKey("leaderboard_enabled")
         val LAST_LEADERBOARD_UPLOAD_AT = longPreferencesKey("last_leaderboard_upload_at")
         val LAST_HEARTBEAT_DAY = stringPreferencesKey("last_heartbeat_day")
+        val LAST_UPLOADED_TOTAL = intPreferencesKey("last_uploaded_total")
+        val LAST_UPLOADED_DATE = stringPreferencesKey("last_uploaded_date")
+        val LEADERBOARD_REJOIN_BLOCKED_UNTIL_EPOCH_SEC = longPreferencesKey("leaderboard_rejoin_blocked_until_epoch_sec")
+        val DISMISSED_RESULTS_WEEK_START = stringPreferencesKey("dismissed_results_week_start")
 
         // Offline Leaderboard Cache
         val CACHE_CHAMPION_TOP5 = stringPreferencesKey("cache_champion_top5")
@@ -55,6 +59,7 @@ class PreferencesManager(private val context: Context) {
         val CACHE_CHAMPION_FULL50 = stringPreferencesKey("cache_champion_full50")
         val CACHE_DOOMSCROLLER_FULL50 = stringPreferencesKey("cache_doomscroller_full50")
         val CACHE_HOME_HIGHLIGHTS = stringPreferencesKey("cache_home_highlights")
+        val CACHE_LAST_WEEK_WINNERS = stringPreferencesKey("cache_last_week_winners")
     }
 
     val userNameFlow: Flow<String> = context.dataStore.data.map { preferences ->
@@ -254,6 +259,22 @@ class PreferencesManager(private val context: Context) {
         preferences[LAST_HEARTBEAT_DAY] ?: ""
     }
 
+    val lastUploadedTotalFlow: Flow<Int> = context.dataStore.data.map { preferences ->
+        preferences[LAST_UPLOADED_TOTAL] ?: 0
+    }
+
+    val lastUploadedDateFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[LAST_UPLOADED_DATE] ?: ""
+    }
+
+    val leaderboardRejoinBlockedUntilEpochSecFlow: Flow<Long> = context.dataStore.data.map { preferences ->
+        preferences[LEADERBOARD_REJOIN_BLOCKED_UNTIL_EPOCH_SEC] ?: 0L
+    }
+
+    val dismissedResultsWeekStartFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[DISMISSED_RESULTS_WEEK_START] ?: ""
+    }
+
     suspend fun getLeaderboardAuthSnapshot(): LeaderboardAuthSnapshot {
         val prefs = context.dataStore.data.first()
         return LeaderboardAuthSnapshot(
@@ -302,6 +323,25 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
+    suspend fun setLastUploadedScore(dateIso: String, total: Int) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_UPLOADED_DATE] = dateIso
+            preferences[LAST_UPLOADED_TOTAL] = total
+        }
+    }
+
+    suspend fun setLeaderboardRejoinBlockedUntilEpochSec(epochSec: Long) {
+        context.dataStore.edit { preferences ->
+            preferences[LEADERBOARD_REJOIN_BLOCKED_UNTIL_EPOCH_SEC] = epochSec
+        }
+    }
+
+    suspend fun setDismissedResultsWeekStart(weekStart: String) {
+        context.dataStore.edit { preferences ->
+            preferences[DISMISSED_RESULTS_WEEK_START] = weekStart
+        }
+    }
+
     suspend fun getCachedJson(key: Preferences.Key<String>): String? {
         return context.dataStore.data.first()[key]
     }
@@ -322,11 +362,15 @@ class PreferencesManager(private val context: Context) {
             preferences[LEADERBOARD_ENABLED] = true
             preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
             preferences.remove(LAST_HEARTBEAT_DAY)
+            preferences.remove(LAST_UPLOADED_TOTAL)
+            preferences.remove(LAST_UPLOADED_DATE)
+            preferences.remove(DISMISSED_RESULTS_WEEK_START)
             preferences.remove(CACHE_CHAMPION_TOP5)
             preferences.remove(CACHE_DOOMSCROLLER_TOP5)
             preferences.remove(CACHE_CHAMPION_FULL50)
             preferences.remove(CACHE_DOOMSCROLLER_FULL50)
             preferences.remove(CACHE_HOME_HIGHLIGHTS)
+            preferences.remove(CACHE_LAST_WEEK_WINNERS)
         }
     }
 }

@@ -5,9 +5,13 @@ import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,16 +36,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudDownload
-import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
@@ -64,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -205,8 +209,7 @@ private fun AccountPreferencesContent(
     val leaderboardRepo = app.leaderboardRepository
     val syncManager = app.leaderboardSyncManager
 
-    var importText by remember { mutableStateOf("") }
-    var showImportDialog by remember { mutableStateOf(false) }
+    var devSettingsExpanded by remember { mutableStateOf(false) }
 
     var showEditNicknameDialog by remember { mutableStateOf(false) }
     var tempNickname by remember { mutableStateOf(userName) }
@@ -264,117 +267,6 @@ private fun AccountPreferencesContent(
                     streak = currentStreak,
                     scene = MoodScene.MORNING
                 )
-            }
-
-            // Weekly Leaderboard Controls
-            Column {
-                SettingsGroupHeader("Weekly leaderboard")
-                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            ScrolyIconBadge(
-                                icon = Icons.Rounded.EmojiEvents,
-                                tint = GoldPrimary,
-                                size = 38.dp,
-                                iconSize = 19.dp,
-                                cornerRadius = 12.dp
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    text = "Leaderboard nickname",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = TextWarmWhite
-                                )
-                                Text(
-                                    text = if (leaderboardJoined) "$userName • changeable every 7 days" else userName,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextWarmGrey
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(GoldPrimary.copy(alpha = 0.16f))
-                                .border(1.dp, GoldPrimary.copy(alpha = 0.4f), CircleShape)
-                                .testTag("settings_edit_nickname_button")
-                                .clickable {
-                                    tempNickname = userName
-                                    nicknameError = null
-                                    showEditNicknameDialog = true
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                androidx.compose.material3.Icon(
-                                    imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "Edit nickname",
-                                    tint = GoldPrimary,
-                                    modifier = Modifier.width(14.dp)
-                                )
-                                Text(
-                                    text = "Edit",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = GoldPrimary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 12.dp))
-
-                    SettingsSwitchRow(
-                        title = "Show me on leaderboard",
-                        subtitle = "Share weekly reel counts in Champion & Doomscroller boards.",
-                        checked = leaderboardEnabled,
-                        onCheckedChange = { enabled ->
-                            scope.launch {
-                                when (val res = leaderboardRepo.setLeaderboardVisibility(enabled)) {
-                                    is ApiResult.Success -> {
-                                        Toast.makeText(
-                                            context,
-                                            if (enabled) "Visible on weekly leaderboard" else "Hidden from weekly leaderboard",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                    is ApiResult.Error -> {
-                                        Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                        },
-                        icon = Icons.Rounded.Visibility,
-                        paddingValues = PaddingValues(0.dp)
-                    )
-
-                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 14.dp))
-
-                    ScrolyDangerButton(
-                        text = if (isDeletingLeaderboard) "Deleting..." else "Delete my leaderboard data",
-                        icon = Icons.Rounded.DeleteOutline,
-                        onClick = {
-                            if (!isDeletingLeaderboard) {
-                                showDeleteLeaderboardDialog = true
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("delete_leaderboard_data_button")
-                    )
-                }
             }
 
             // Weekly Leaderboard Controls
@@ -611,7 +503,7 @@ private fun AccountPreferencesContent(
                 }
             }
 
-            // 4. Data Backups
+            // 4. Data Backups (Export JSON only)
             Column {
                 SettingsGroupHeader("Data backups")
                 ScrolyCard(contentPadding = PaddingValues(18.dp)) {
@@ -623,70 +515,86 @@ private fun AccountPreferencesContent(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        ScrolyPrimaryButton(
-                            text = "Export JSON",
-                            icon = Icons.Rounded.CloudDownload,
-                            onClick = {
-                                scope.launch {
-                                    val json = repository.exportToJson()
-                                    clipboardManager.setText(AnnotatedString(json))
-                                    Toast.makeText(context, "Data JSON copied to clipboard!", Toast.LENGTH_LONG).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("export_json_button")
-                        )
-
-                        ScrolyOutlinedButton(
-                            text = "Export CSV",
-                            icon = Icons.Rounded.TableChart,
-                            accentColor = InfoBlue,
-                            onClick = {
-                                scope.launch {
-                                    val csv = repository.exportToCsv()
-                                    clipboardManager.setText(AnnotatedString(csv))
-                                    Toast.makeText(context, "Data CSV copied to clipboard!", Toast.LENGTH_LONG).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("export_csv_button")
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    ScrolyOutlinedButton(
-                        text = "Import backup JSON",
-                        icon = Icons.Rounded.CloudUpload,
-                        onClick = { showImportDialog = true },
+                    ScrolyPrimaryButton(
+                        text = "Export JSON",
+                        icon = Icons.Rounded.CloudDownload,
+                        onClick = {
+                            scope.launch {
+                                val json = repository.exportToJson()
+                                clipboardManager.setText(AnnotatedString(json))
+                                Toast.makeText(context, "Data JSON copied to clipboard!", Toast.LENGTH_LONG).show()
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("import_backup_button")
+                            .testTag("export_json_button")
                     )
                 }
             }
 
-            // 5. System Diagnostics & Debug TreeDumps (100% preserved)
-            Column {
-                SettingsGroupHeader("System diagnostics")
-                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
-                    Text(
-                        text = "Engine diagnostics",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextWarmWhite
+            // 5. Collapsible Developer Settings (Diagnostics & Debug TreeDumps)
+            val chevronRotation by animateFloatAsState(
+                targetValue = if (devSettingsExpanded) 180f else 0f,
+                animationSpec = tween(220),
+                label = "dev_settings_chevron"
+            )
+            ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("developer_settings_toggle_row")
+                        .clickable { devSettingsExpanded = !devSettingsExpanded },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ScrolyIconBadge(
+                        icon = Icons.Rounded.BugReport,
+                        tint = if (devSettingsExpanded) GoldPrimary else TextWarmGrey,
+                        size = 38.dp,
+                        iconSize = 19.dp,
+                        cornerRadius = 12.dp
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Verify live tracking status or force-restart the monitoring service. Counts stay safe.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextWarmGrey
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Developer settings",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextWarmWhite
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Diagnostics & debug tools",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextWarmGrey
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    androidx.compose.material3.Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (devSettingsExpanded) "Collapse developer settings" else "Expand developer settings",
+                        tint = TextWarmGrey,
+                        modifier = Modifier.rotate(chevronRotation)
                     )
+                }
+
+                AnimatedVisibility(
+                    visible = devSettingsExpanded,
+                    enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+                    exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 16.dp))
+
+                        Text(
+                            text = "Engine diagnostics",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextWarmWhite
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Verify live tracking status or force-restart the monitoring service. Counts stay safe.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextWarmGrey
+                        )
 
                     Spacer(modifier = Modifier.height(14.dp))
 
@@ -944,83 +852,12 @@ private fun AccountPreferencesContent(
                             .fillMaxWidth()
                             .testTag("clear_debug_logs_button")
                     )
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(26.dp))
         }
-    }
-
-    if (showImportDialog) {
-        AlertDialog(
-            onDismissRequest = { showImportDialog = false },
-            containerColor = WarmCardSurface,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    text = "Import backup JSON",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = TextWarmWhite
-                )
-            },
-            text = {
-                Column {
-                    Text(
-                        text = "Paste your previously exported Scroly backup JSON string here to merge logs:",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondaryWarm,
-                        modifier = Modifier.padding(bottom = 12.dp)
-                    )
-                    OutlinedTextField(
-                        value = importText,
-                        onValueChange = { importText = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        placeholder = {
-                            Text(
-                                "Paste JSON text...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextWarmGrey
-                            )
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = GoldPrimary,
-                            unfocusedBorderColor = GlassStrokeMedium,
-                            focusedTextColor = TextWarmWhite,
-                            unfocusedTextColor = TextWarmWhite,
-                            focusedContainerColor = WarmCardSubtle,
-                            unfocusedContainerColor = WarmCardSubtle
-                        )
-                    )
-                }
-            },
-            confirmButton = {
-                ScrolyPrimaryButton(
-                    text = "Import",
-                    onClick = {
-                        if (importText.isNotEmpty()) {
-                            scope.launch {
-                                val success = repository.importFromJson(importText)
-                                if (success) {
-                                    Toast.makeText(context, "Logs successfully imported!", Toast.LENGTH_SHORT).show()
-                                    showImportDialog = false
-                                    importText = ""
-                                } else {
-                                    Toast.makeText(context, "Failed to parse JSON. Please try again.", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                    }
-                )
-            },
-            dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) {
-                    Text("Cancel", style = MaterialTheme.typography.labelLarge, color = TextWarmGrey)
-                }
-            }
-        )
     }
 
     if (showEditNicknameDialog) {
@@ -1143,7 +980,7 @@ private fun AccountPreferencesContent(
             },
             text = {
                 Text(
-                    text = "This removes your profile and weekly scores from the online leaderboard. Your local phone stats stay untouched.",
+                    text = "This removes your profile and weekly scores from the online leaderboard. Your local phone stats stay untouched.\n\nYou won't be able to rejoin until next week's battle starts.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondaryWarm
                 )

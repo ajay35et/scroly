@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,8 +54,10 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,10 +67,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.example.R
 import com.example.ScrollApplication
 import com.example.data.ScrollRepository
 import com.example.leaderboard.ApiErrorCode
 import com.example.leaderboard.ApiResult
+import com.example.leaderboard.LastWeekWinners
 import com.example.leaderboard.LeaderboardBoard
 import com.example.leaderboard.LeaderboardLoadState
 import com.example.leaderboard.LeaderboardRepository
@@ -75,7 +80,7 @@ import com.example.leaderboard.LeaderboardRow
 import com.example.leaderboard.SupabaseConfig
 import com.example.ui.components.BrainMascot
 import com.example.ui.components.MascotMood
-import com.example.ui.components.mascotMoodForRatio
+import com.example.ui.components.WeeklyResultsCard
 import com.example.ui.theme.AmberGlow
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.DeepAmberBrown
@@ -106,6 +111,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.TimeZone
+import kotlin.math.roundToInt
 
 private data class PodiumSlotSpec(
     val rank: Int,
@@ -135,16 +141,43 @@ fun BattleLeaderboardContent(
 
     val leaderboardJoined by repository.preferencesManager.leaderboardJoinedFlow.collectAsState(initial = false)
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "")
+    val rejoinBlockedUntilSec by repository.preferencesManager.leaderboardRejoinBlockedUntilEpochSecFlow.collectAsState(initial = 0L)
+    val dismissedResultsWeekStart by repository.preferencesManager.dismissedResultsWeekStartFlow.collectAsState(initial = "")
 
-    var selectedBoard by remember { mutableStateOf(LeaderboardBoard.CHAMPION) }
+    var selectedBoard by remember { mutableStateOf(LeaderboardBoard.DOOMSCROLLER) }
     var podiumState by remember { mutableStateOf(LeaderboardLoadState(isLoading = true)) }
     var isPullRefreshing by remember { mutableStateOf(false) }
+    var lastWeekWinners by remember { mutableStateOf<LastWeekWinners?>(null) }
+    var nowEpochSec by remember { mutableStateOf(System.currentTimeMillis() / 1000L) }
 
     var showFullSheet by remember { mutableStateOf(false) }
-    var sheetBoard by remember { mutableStateOf(LeaderboardBoard.CHAMPION) }
+    var sheetBoard by remember { mutableStateOf(LeaderboardBoard.DOOMSCROLLER) }
     var sheetState by remember { mutableStateOf(LeaderboardLoadState()) }
 
     val countdownText = rememberIstWeekCountdown()
+
+    LaunchedEffect(rejoinBlockedUntilSec) {
+        nowEpochSec = System.currentTimeMillis() / 1000L
+        while (rejoinBlockedUntilSec > nowEpochSec) {
+            delay(30_000L)
+            nowEpochSec = System.currentTimeMillis() / 1000L
+        }
+    }
+
+    LaunchedEffect(leaderboardJoined) {
+        val cachedWinners = leaderboardRepo.getCachedLastWeekWinners()
+        if (cachedWinners != null) {
+            lastWeekWinners = cachedWinners
+        }
+        if (!leaderboardJoined) {
+            lastWeekWinners = null
+            return@LaunchedEffect
+        }
+        val fetchedWinners = leaderboardRepo.fetchLastWeekWinners()
+        if (fetchedWinners != null) {
+            lastWeekWinners = fetchedWinners
+        }
+    }
 
     suspend fun refreshPodium(board: LeaderboardBoard, uploadFirst: Boolean, showSpinnerIfEmpty: Boolean) {
         val cached = leaderboardRepo.getCachedTop5(board)
@@ -275,9 +308,27 @@ fun BattleLeaderboardContent(
                     .widthIn(max = 600.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                val visibleWinners = lastWeekWinners?.takeIf {
+                    leaderboardJoined &&
+                        it.doomscroller != null &&
+                        dismissedResultsWeekStart != it.weekStart
+                }
+                if (visibleWinners != null) {
+                    WeeklyResultsCard(
+                        winners = visibleWinners,
+                        onDismiss = {
+                            scope.launch {
+                                repository.preferencesManager.setDismissedResultsWeekStart(visibleWinners.weekStart)
+                            }
+                        }
+                    )
+                }
+
                 if (!leaderboardJoined) {
                     JoinLeaderboardCard(
                         suggestedName = userName,
+                        blockedUntilEpochSec = rejoinBlockedUntilSec,
+                        nowEpochSec = nowEpochSec,
                         onJoinSuccess = {
                             scope.launch {
                                 refreshPodium(
@@ -293,7 +344,7 @@ fun BattleLeaderboardContent(
                     )
                 }
 
-                // Segmented Board Toggle: Champion 🏆 (default) vs Doomscroller 🔥
+                // Segmented Board Toggle: Doomscroller 🔥 (default) vs Champion 🏆
                 BoardSegmentedToggle(
                     selectedBoard = selectedBoard,
                     onSelectBoard = { board ->
@@ -376,6 +427,8 @@ fun BattleLeaderboardContent(
 @Composable
 private fun JoinLeaderboardCard(
     suggestedName: String,
+    blockedUntilEpochSec: Long,
+    nowEpochSec: Long,
     onJoinRequest: suspend (String) -> ApiResult<String>,
     onJoinSuccess: () -> Unit
 ) {
@@ -387,6 +440,13 @@ private fun JoinLeaderboardCard(
     var nickname by remember(initialDraft) { mutableStateOf(initialDraft) }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
+
+    val isRejoinBlocked = blockedUntilEpochSec > nowEpochSec
+    val remainingBlockText = if (isRejoinBlocked) {
+        formatRemainingBlockDuration(blockedUntilEpochSec - nowEpochSec)
+    } else {
+        ""
+    }
 
     ScrolyCard(
         cornerRadius = 26.dp,
@@ -429,7 +489,7 @@ private fun JoinLeaderboardCard(
             label = { Text("Nickname") },
             placeholder = { Text("e.g. FocusNinja") },
             singleLine = true,
-            enabled = !isSubmitting,
+            enabled = !isSubmitting && !isRejoinBlocked,
             shape = RoundedCornerShape(16.dp),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = GoldPrimary,
@@ -454,7 +514,30 @@ private fun JoinLeaderboardCard(
             color = TextWarmGrey
         )
 
-        if (errorText != null) {
+        if (isRejoinBlocked) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(GoldPrimary.copy(alpha = 0.14f))
+                    .border(1.dp, GoldPrimary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Wait for next week's battle 🕒",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = GoldPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "You can rejoin on Monday 12:00 AM • $remainingBlockText",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondaryWarm
+                )
+            }
+        } else if (errorText != null) {
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = errorText!!,
@@ -466,9 +549,13 @@ private fun JoinLeaderboardCard(
         Spacer(modifier = Modifier.height(14.dp))
 
         ScrolyPrimaryButton(
-            text = if (isSubmitting) "Joining..." else "Join",
+            text = when {
+                isRejoinBlocked -> "Wait for next week's battle 🕒"
+                isSubmitting -> "Joining..."
+                else -> "Join"
+            },
             icon = Icons.Rounded.EmojiEvents,
-            enabled = !isSubmitting,
+            enabled = !isSubmitting && !isRejoinBlocked,
             onClick = {
                 val localError = LeaderboardRepository.validateNickname(nickname)
                 if (localError != null) {
@@ -485,7 +572,9 @@ private fun JoinLeaderboardCard(
                         }
                         is ApiResult.Error -> {
                             isSubmitting = false
-                            errorText = res.message
+                            if (res.code != ApiErrorCode.REJOIN_BLOCKED) {
+                                errorText = res.message
+                            }
                         }
                     }
                 }
@@ -511,8 +600,8 @@ private fun BoardSegmentedToggle(
             .padding(4.dp)
     ) {
         val options = listOf(
-            LeaderboardBoard.CHAMPION to "Champion 🏆",
-            LeaderboardBoard.DOOMSCROLLER to "Doomscroller 🔥"
+            LeaderboardBoard.DOOMSCROLLER to "Doomscroller 🔥",
+            LeaderboardBoard.CHAMPION to "Champion 🏆"
         )
         options.forEach { (board, label) ->
             val active = selectedBoard == board
@@ -672,6 +761,12 @@ private fun WeeklyPodiumCard(
                     }
                 }
                 else -> {
+                    val podiumRows = remember(loadState.rows) {
+                        loadState.rows.filter { it.rank in 1..5 }
+                    }
+                    val brainLevelByTotal = remember(podiumRows) {
+                        podiumBrainLevelMap(podiumRows)
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -681,24 +776,20 @@ private fun WeeklyPodiumCard(
                             val row = loadState.rows.firstOrNull { it.rank == slot.rank }
                             val isPopulated = row != null
                             val isUser = row?.isMe == true
-                            val mood = if (row != null) {
-                                mascotMoodForRatio(row.total.toFloat() / (7f * 200f))
-                            } else {
-                                MascotMood.OKAY
-                            }
-                            val showCrown = board == LeaderboardBoard.CHAMPION && slot.rank == 1 && isPopulated
+                            val level = if (row != null) (brainLevelByTotal[row.total] ?: 3) else 3
+                            val iconSize = if (slot.rank == 1) 52.dp else 40.dp
 
                             Column(
                                 modifier = Modifier.weight(1f),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                BrainMascot(
-                                    mood = mood,
-                                    size = if (slot.rank == 1) 52.dp else 40.dp,
-                                    showCrown = showCrown,
-                                    showHands = false,
-                                    animateBounce = isPopulated && slot.rank <= 2,
-                                    modifier = if (isPopulated) Modifier else Modifier.alpha(0.32f)
+                                Image(
+                                    painter = painterResource(id = stillBrainDrawableForLevel(level)),
+                                    contentDescription = if (row != null) "${row.displayName} brain level $level" else "Empty podium slot",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .size(iconSize)
+                                        .alpha(if (isPopulated) 1f else 0.32f)
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Box(
@@ -1052,4 +1143,36 @@ private fun computeIstWeekCountdown(): String {
     val hours = (totalMinutes % (24L * 60L)) / 60L
     val minutes = totalMinutes % 60L
     return if (days > 0) "${days}d ${hours}h left" else "${hours}h ${minutes}m left"
+}
+
+private fun formatRemainingBlockDuration(remainingSeconds: Long): String {
+    val clamped = remainingSeconds.coerceAtLeast(0L)
+    val totalMinutes = clamped / 60L
+    val days = totalMinutes / (24L * 60L)
+    val hours = (totalMinutes % (24L * 60L)) / 60L
+    val minutes = totalMinutes % 60L
+    return when {
+        days > 0 -> "${days}d ${hours}h left"
+        hours > 0 -> "${hours}h ${minutes}m left"
+        else -> "${minutes.coerceAtLeast(1)}m left"
+    }
+}
+
+private fun podiumBrainLevelMap(podiumRows: List<LeaderboardRow>): Map<Int, Int> {
+    val distinctTotals = podiumRows.map { it.total }.distinct().sorted()
+    val n = distinctTotals.size
+    if (n == 0) return emptyMap()
+    if (n == 1) return mapOf(distinctTotals[0] to 3)
+    return distinctTotals.mapIndexed { index, total ->
+        val level = (1 + ((index * 4f) / (n - 1)).roundToInt()).coerceIn(1, 5)
+        total to level
+    }.toMap()
+}
+
+private fun stillBrainDrawableForLevel(level: Int): Int = when (level.coerceIn(1, 5)) {
+    1 -> R.drawable.brain_still_1
+    2 -> R.drawable.brain_still_2
+    3 -> R.drawable.brain_still_3
+    4 -> R.drawable.brain_still_4
+    else -> R.drawable.brain_still_5
 }

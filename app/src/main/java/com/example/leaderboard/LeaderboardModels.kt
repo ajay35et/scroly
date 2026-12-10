@@ -30,6 +30,23 @@ data class HomeHighlights(
     val fetchedAtMs: Long = 0L
 )
 
+@JsonClass(generateAdapter = true)
+data class WeekWinnerRow(
+    val board: String,
+    @Json(name = "display_name") val displayName: String,
+    val total: Int,
+    @Json(name = "is_me") val isMe: Boolean,
+    @Json(name = "week_start") val weekStart: String
+)
+
+@JsonClass(generateAdapter = true)
+data class LastWeekWinners(
+    val weekStart: String,
+    val champion: WeekWinnerRow? = null,
+    val doomscroller: WeekWinnerRow? = null,
+    val fetchedAtMs: Long = 0L
+)
+
 data class AuthSession(
     val userId: String,
     val accessToken: String,
@@ -42,6 +59,7 @@ enum class ApiErrorCode {
     NETWORK,
     UNAUTHORIZED,
     NAME_COOLDOWN,
+    REJOIN_BLOCKED,
     INVALID_NAME,
     SERVER,
     UNKNOWN
@@ -52,7 +70,8 @@ sealed class ApiResult<out T> {
     data class Error(
         val code: ApiErrorCode,
         val message: String,
-        val daysLeft: Int? = null
+        val daysLeft: Int? = null,
+        val blockedUntilEpochSec: Long? = null
     ) : ApiResult<Nothing>()
 }
 
