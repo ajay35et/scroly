@@ -293,11 +293,35 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
+    // Separate overlay visibility tracking (show after 300ms stable, hide after 2 consecutive misses ~200ms)
+    private var instaOverlayPresentSinceMs: Long? = null
+    private var instaOverlayPendingShowJob: Job? = null
+    private var instaOverlayMissCount = 0
+    private var instaOverlayFirstMissMs = 0L
+    private var instaOverlayLastMissMs = 0L
+
+    private var ytOverlayPresentSinceMs: Long? = null
+    private var ytOverlayPendingShowJob: Job? = null
+    private var ytOverlayMissCount = 0
+    private var ytOverlayFirstMissMs = 0L
+    private var ytOverlayLastMissMs = 0L
+
+    @Volatile
+    private var fbOverlayPresentSinceMs: Long? = null
+    @Volatile
+    private var fbOverlayMissCount = 0
+    @Volatile
+    private var fbOverlayFirstMissMs = 0L
+    @Volatile
+    private var fbOverlayLastMissMs = 0L
+    private val fbOverlayShowRunnable = Runnable { verifyFbOverlayShowOnWorker() }
+
     // Screen-off receiver to reset active Reels & Shorts state while preserving last counted identities
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                 logReelCount("screen off -> resetting IG Reels, YT Shorts & FB Reels state to INACTIVE (preserving lastCountedIdentity)")
+                hideAllOverlays(reason = "screen_off")
                 resetReelsRuntimeState(preserveLastCountedIdentity = true)
                 resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "screen_off")
                 scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "screen_off")
@@ -309,13 +333,20 @@ class ScrollAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
-        val packageName = event.packageName?.toString() ?: ""
+        val eventType = event.eventType
+        val isWindowStateChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isWindowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+
+        var packageName = event.packageName?.toString() ?: ""
+        if (packageName.isEmpty() && isWindowsChanged) {
+            packageName = getForegroundPackageName()
+        }
         if (packageName.isEmpty()) return
 
         // Our own floating counter fires accessibility events every time its number changes.
         // Never treat them as "user switched app". Only our own Activity opening counts as leaving.
         if (packageName == applicationContext.packageName) {
-            val isOwnActivityOpened = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            val isOwnActivityOpened = isWindowStateChanged &&
                     event.className?.toString()?.endsWith("Activity") == true
             if (!isOwnActivityOpened) return
         }
@@ -332,27 +363,27 @@ class ScrollAccessibilityService : AccessibilityService() {
             startMonitoringService()
             ensureLeaveWatchdog()
         } else {
-            val isTransientSystemPkg = packageName.contains("systemui", ignoreCase = true) ||
-                    packageName.contains("inputmethod", ignoreCase = true)
+            val isSystemUiPkg = packageName.contains("systemui", ignoreCase = true)
+            val isInputMethodPkg = packageName.contains("inputmethod", ignoreCase = true)
+            val isLauncherOrRecents = isHomeOrRecentsPackage(packageName) || isSystemUiPkg
 
-            // Do not let transient status-bar/keyboard content events disrupt active Reels state
-            if (isTransientSystemPkg && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // Do not let keyboard events or non-window status-bar content updates disrupt active Reels state
+            if (isInputMethodPkg || (isSystemUiPkg && !isWindowStateChanged && !isWindowsChanged)) {
                 return
             }
 
-            // BUG 2 FIX: Never let our own floating overlay window (or any non-focusable overlay/system
-            // event) silently reset YouTube Shorts or Facebook Reels state while the target app is still foreground!
-            val isOwnOverlayPkg = packageName == applicationContext.packageName
-            // A window switch to Home / Recents / any normal app is authoritative: do not second-guess it
-            // with rootInActiveWindow (it is often still the old app for a few ms).
-            val isTrustedSwitch = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                    (isHomeOrRecentsPackage(packageName) || !isTransientOverlayPackage(packageName))
-            if (!isTrustedSwitch && (isOwnOverlayPkg ||
+            // Skip the "activeWindowPkg is youtube/facebook -> return" guard on Launcher & SystemUI (Home/Recents)
+            // and on non-transient app window transitions, so Home/Recents/App switch hides immediately.
+            val isWindowTransition = isWindowStateChanged || isWindowsChanged
+            val skipActiveWindowGuard = isLauncherOrRecents ||
+                    (isWindowTransition && !isTransientOverlayPackage(packageName))
+            if (!skipActiveWindowGuard && (
+                packageName == applicationContext.packageName ||
                 ytShortsState == ReelsState.ACTIVE ||
                 ytPresentSinceMs != null ||
                 fbReelsState == ReelsState.ACTIVE ||
-                fbInForeground)
-            ) {
+                fbInForeground
+            )) {
                 val activeWindowPkg = getActiveWindowPackageName()
                 if (activeWindowPkg.contains("youtube", ignoreCase = true) ||
                     FacebookReelsConfig.isSupportedFacebookPackage(activeWindowPkg)
@@ -361,15 +392,19 @@ class ScrollAccessibilityService : AccessibilityService() {
                 }
             }
 
-            // Instantly update current app so the overlay auto-hides on Home / other apps
+            // On TYPE_WINDOW_STATE_CHANGED / TYPE_WINDOWS_CHANGED for non-supported packages,
+            // immediately update currentApp and clear all 3 overlay flags.
+            val hideReason = if (isLauncherOrRecents) "home" else "other_app"
             updateCurrentApp(packageName)
+            hideAllOverlays(reason = hideReason)
             resetReelsRuntimeState(preserveLastCountedIdentity = true)
             resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$packageName")
             updateYtShortsActive(false)
             scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$packageName")
 
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                val isIgnoredPkg = isTransientSystemPkg ||
+            if (isWindowStateChanged) {
+                val isIgnoredPkg = isSystemUiPkg ||
+                        isInputMethodPkg ||
                         packageName.contains("android", ignoreCase = true) ||
                         packageName.contains("launcher", ignoreCase = true)
                 if (!isIgnoredPkg) {
@@ -383,6 +418,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         // YOUTUBE SHORTS — LAYOUT FINGERPRINT STATE MACHINE & COUNTING
         // =====================================================================
         if (isYouTube) {
+            resetInstaOverlayTracking()
+            resetFbOverlayTracking()
             resetReelsRuntimeState(preserveLastCountedIdentity = true)
             scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_youtube")
             handleYouTubeAccessibilityEvent(event)
@@ -395,6 +432,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         // =====================================================================
         if (isFacebook) {
             fbInForeground = true
+            resetInstaOverlayTracking()
+            resetYtOverlayTracking()
             resetReelsRuntimeState(preserveLastCountedIdentity = true)
             resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_facebook")
             updateYtShortsActive(false)
@@ -405,6 +444,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         // =====================================================================
         // INSTAGRAM REELS ONLY — STATE MACHINE & COUNTING
         // =====================================================================
+        resetYtOverlayTracking()
+        resetFbOverlayTracking()
         resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_instagram")
         updateYtShortsActive(false)
         scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_instagram")
@@ -423,6 +464,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (root == null) {
             if (isScrollEvent) {
                 logScrollEventSkippedNullRoot(event)
+            } else {
+                updateInstaOverlayOnSnapshot(isMatched = false, isScrollEvent = false, now = now)
             }
             handleLayoutMissing(now, "null rootInActiveWindow")
             return
@@ -438,6 +481,13 @@ class ScrollAccessibilityService : AccessibilityService() {
 
             // STEP 1: On-demand TreeDump when Instagram Reels is open
             maybeTriggerTreeDump(root, snapshot)
+
+            // Separate overlay visibility tracker (300ms stable show, 2 consecutive misses ~200ms hide)
+            updateInstaOverlayOnSnapshot(
+                isMatched = snapshot.isReelsLayout,
+                isScrollEvent = isScrollEvent,
+                now = now
+            )
 
             // STEP 2: Feed layout fingerprint snapshot into Reels state machine
             processReelsStateMachine(snapshot, now)
@@ -1411,6 +1461,10 @@ class ScrollAccessibilityService : AccessibilityService() {
         pendingIdentityJob = null
         pendingIdentityCandidate = null
         updateInstaReelsActive(false)
+        if (_overlayInstaReelsActive.value) {
+            resetInstaOverlayTracking()
+            logReelCount("overlay hide (reason=left_reels, ms=0)")
+        }
         logReelCount("state ACTIVE -> INACTIVE (reason=$reason; lastCountedIdentity preserved)")
     }
 
@@ -1644,9 +1698,14 @@ class ScrollAccessibilityService : AccessibilityService() {
     private val homePackages: Set<String> by lazy {
         try {
             val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-            packageManager.queryIntentActivities(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
-                .map { it.activityInfo.packageName }
-                .toSet()
+            val resolved = packageManager.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo?.packageName
+            val queried = packageManager.queryIntentActivities(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                .mapNotNull { it.activityInfo?.packageName }
+            buildSet {
+                if (!resolved.isNullOrEmpty() && resolved != "android") add(resolved)
+                addAll(queried.filter { it != "android" })
+            }
         } catch (_: Exception) {
             emptySet()
         }
@@ -1674,9 +1733,226 @@ class ScrollAccessibilityService : AccessibilityService() {
                 pkg.contains("youtube", ignoreCase = true) ||
                 FacebookReelsConfig.isSupportedFacebookPackage(pkg)
 
-    private fun onLeftSupportedApps(pkg: String) {
-        // currentApp changes first -> overlay hides on the very next frame
+    private fun hideAllOverlays(reason: String, elapsedMs: Long = 0L) {
+        val wasVisible = _overlayInstaReelsActive.value ||
+                _overlayYtShortsActive.value ||
+                _overlayFbReelsActive.value
+        resetInstaOverlayTracking()
+        resetYtOverlayTracking()
+        resetFbOverlayTracking()
+        if (wasVisible) {
+            logReelCount("overlay hide (reason=$reason, ms=$elapsedMs)")
+        }
+    }
+
+    private fun resetInstaOverlayTracking() {
+        instaOverlayPresentSinceMs = null
+        instaOverlayPendingShowJob?.cancel()
+        instaOverlayPendingShowJob = null
+        instaOverlayMissCount = 0
+        instaOverlayFirstMissMs = 0L
+        instaOverlayLastMissMs = 0L
+        if (_overlayInstaReelsActive.value) {
+            updateOverlayInstaReelsActive(false)
+        }
+    }
+
+    private fun resetYtOverlayTracking() {
+        ytOverlayPresentSinceMs = null
+        ytOverlayPendingShowJob?.cancel()
+        ytOverlayPendingShowJob = null
+        ytOverlayMissCount = 0
+        ytOverlayFirstMissMs = 0L
+        ytOverlayLastMissMs = 0L
+        if (_overlayYtShortsActive.value) {
+            updateOverlayYtShortsActive(false)
+        }
+    }
+
+    private fun resetFbOverlayTracking() {
+        fbOverlayPresentSinceMs = null
+        fbOverlayMissCount = 0
+        fbOverlayFirstMissMs = 0L
+        fbOverlayLastMissMs = 0L
+        fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
+        if (_overlayFbReelsActive.value) {
+            updateOverlayFbReelsActive(false)
+        }
+    }
+
+    private fun resetFbOverlayTrackingOnWorker() {
+        fbOverlayPresentSinceMs = null
+        fbOverlayMissCount = 0
+        fbOverlayFirstMissMs = 0L
+        fbOverlayLastMissMs = 0L
+        fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
+        if (_overlayFbReelsActive.value) {
+            updateOverlayFbReelsActive(false)
+        }
+    }
+
+    private fun updateInstaOverlayOnSnapshot(isMatched: Boolean, isScrollEvent: Boolean, now: Long) {
+        if (isMatched) {
+            instaOverlayMissCount = 0
+            instaOverlayFirstMissMs = 0L
+            instaOverlayLastMissMs = 0L
+            if (_overlayInstaReelsActive.value) {
+                instaOverlayPresentSinceMs = null
+                return
+            }
+            val presentSince = instaOverlayPresentSinceMs
+            if (presentSince == null) {
+                instaOverlayPresentSinceMs = now
+                scheduleInstaOverlayShowCheck()
+            } else if (now - presentSince >= OVERLAY_SHOW_STABLE_MS) {
+                instaOverlayPendingShowJob?.cancel()
+                instaOverlayPendingShowJob = null
+                instaOverlayPresentSinceMs = null
+                updateOverlayInstaReelsActive(true)
+                logReelCount("overlay show (reason=reels_stable)")
+            }
+        } else {
+            instaOverlayPresentSinceMs = null
+            instaOverlayPendingShowJob?.cancel()
+            instaOverlayPendingShowJob = null
+            if (!_overlayInstaReelsActive.value) {
+                instaOverlayMissCount = 0
+                return
+            }
+            if (isScrollEvent) return
+            if (instaOverlayMissCount == 0) {
+                instaOverlayMissCount = 1
+                instaOverlayFirstMissMs = now
+                instaOverlayLastMissMs = now
+            } else if (now - instaOverlayLastMissMs >= OVERLAY_MISS_MIN_GAP_MS) {
+                instaOverlayMissCount++
+                instaOverlayLastMissMs = now
+            }
+            if (instaOverlayMissCount >= OVERLAY_HIDE_MISS_THRESHOLD) {
+                val elapsed = (now - instaOverlayFirstMissMs).coerceAtLeast(0L)
+                resetInstaOverlayTracking()
+                logReelCount("overlay hide (reason=left_reels, ms=$elapsed)")
+            }
+        }
+    }
+
+    private fun scheduleInstaOverlayShowCheck() {
+        instaOverlayPendingShowJob?.cancel()
+        instaOverlayPendingShowJob = serviceScope.launch {
+            delay(OVERLAY_SHOW_STABLE_MS)
+            val presentSince = instaOverlayPresentSinceMs ?: return@launch
+            if (_overlayInstaReelsActive.value) return@launch
+            if (!isSupportedSocialPackage(_currentApp.value) ||
+                !_currentApp.value.contains("instagram", ignoreCase = true)
+            ) {
+                instaOverlayPresentSinceMs = null
+                return@launch
+            }
+            if (System.currentTimeMillis() - presentSince < OVERLAY_SHOW_STABLE_MS) return@launch
+
+            val liveRoot = try { rootInActiveWindow } catch (_: Exception) { null } ?: return@launch
+            try {
+                if (liveRoot.packageName?.toString()?.contains("instagram", ignoreCase = true) != true) {
+                    instaOverlayPresentSinceMs = null
+                    return@launch
+                }
+                val (w, h) = getScreenDimensions()
+                if (inspectInstagramReelsLayout(liveRoot, w, h).isReelsLayout) {
+                    instaOverlayPresentSinceMs = null
+                    updateOverlayInstaReelsActive(true)
+                    logReelCount("overlay show (reason=reels_stable)")
+                } else {
+                    instaOverlayPresentSinceMs = null
+                }
+            } finally {
+                safeRecycle(liveRoot)
+            }
+        }
+    }
+
+    private fun updateYtOverlayOnSnapshot(isMatched: Boolean, isScrollEvent: Boolean, now: Long) {
+        if (isMatched) {
+            ytOverlayMissCount = 0
+            ytOverlayFirstMissMs = 0L
+            ytOverlayLastMissMs = 0L
+            if (_overlayYtShortsActive.value) {
+                ytOverlayPresentSinceMs = null
+                return
+            }
+            val presentSince = ytOverlayPresentSinceMs
+            if (presentSince == null) {
+                ytOverlayPresentSinceMs = now
+                scheduleYtOverlayShowCheck()
+            } else if (now - presentSince >= OVERLAY_SHOW_STABLE_MS) {
+                ytOverlayPendingShowJob?.cancel()
+                ytOverlayPendingShowJob = null
+                ytOverlayPresentSinceMs = null
+                updateOverlayYtShortsActive(true)
+                logReelCount("overlay show (reason=reels_stable)")
+            }
+        } else {
+            ytOverlayPresentSinceMs = null
+            ytOverlayPendingShowJob?.cancel()
+            ytOverlayPendingShowJob = null
+            if (!_overlayYtShortsActive.value) {
+                ytOverlayMissCount = 0
+                return
+            }
+            if (isScrollEvent) return
+            if (ytOverlayMissCount == 0) {
+                ytOverlayMissCount = 1
+                ytOverlayFirstMissMs = now
+                ytOverlayLastMissMs = now
+            } else if (now - ytOverlayLastMissMs >= OVERLAY_MISS_MIN_GAP_MS) {
+                ytOverlayMissCount++
+                ytOverlayLastMissMs = now
+            }
+            if (ytOverlayMissCount >= OVERLAY_HIDE_MISS_THRESHOLD) {
+                val elapsed = (now - ytOverlayFirstMissMs).coerceAtLeast(0L)
+                resetYtOverlayTracking()
+                logReelCount("overlay hide (reason=left_reels, ms=$elapsed)")
+            }
+        }
+    }
+
+    private fun scheduleYtOverlayShowCheck() {
+        ytOverlayPendingShowJob?.cancel()
+        ytOverlayPendingShowJob = serviceScope.launch {
+            delay(OVERLAY_SHOW_STABLE_MS)
+            val presentSince = ytOverlayPresentSinceMs ?: return@launch
+            if (_overlayYtShortsActive.value) return@launch
+            if (!isSupportedSocialPackage(_currentApp.value) ||
+                !_currentApp.value.contains("youtube", ignoreCase = true)
+            ) {
+                ytOverlayPresentSinceMs = null
+                return@launch
+            }
+            if (System.currentTimeMillis() - presentSince < OVERLAY_SHOW_STABLE_MS) return@launch
+
+            val liveRoot = try { rootInActiveWindow } catch (_: Exception) { null } ?: return@launch
+            try {
+                if (liveRoot.packageName?.toString()?.contains("youtube", ignoreCase = true) != true) {
+                    ytOverlayPresentSinceMs = null
+                    return@launch
+                }
+                val (w, h) = getScreenDimensions()
+                if (inspectYouTubeShortsLayout(liveRoot, w, h).isShortsLayout) {
+                    ytOverlayPresentSinceMs = null
+                    updateOverlayYtShortsActive(true)
+                    logReelCount("overlay show (reason=reels_stable)")
+                } else {
+                    ytOverlayPresentSinceMs = null
+                }
+            } finally {
+                safeRecycle(liveRoot)
+            }
+        }
+    }
+
+    private fun onLeftSupportedApps(pkg: String, reason: String = "other_app") {
+        // currentApp and overlay flags update first -> overlay hides on the very next frame
         updateCurrentApp(pkg)
+        hideAllOverlays(reason = reason)
         resetReelsRuntimeState(preserveLastCountedIdentity = true)
         resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$pkg")
         updateYtShortsActive(false)
@@ -1686,29 +1962,27 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var leaveWatchdogJob: Job? = null
 
     /**
-     * Overlay guard. Runs every 300ms while a social app is the current app and does NOT wait for
+     * Overlay guard. Runs every 100ms while a social app is the current app and does NOT wait for
      * accessibility events (a closed / killed app stops sending them).
      *
      * 1. Foreground app is not YouTube / Instagram / Facebook -> hide immediately.
-     * 2. No window at all for ~0.9s (app killed, window gone) -> hide.
-     * 3. Foreground app is supported and an overlay flag is on, but its Reels / Shorts UI is not on
-     *    screen for 2 checks in a row (~0.6s) -> hide.
+     * 2. No window at all for 3 checks in a row (~0.3s) -> hide.
+     * 3. Foreground app is supported and overlay is active (or stabilizing), check fingerprint;
+     *    2 consecutive misses (~200ms) -> hide overlay immediately while keeping counting debounce intact.
      */
     private fun ensureLeaveWatchdog() {
         if (leaveWatchdogJob?.isActive == true) return
         leaveWatchdogJob = serviceScope.launch {
             var emptyWindowTicks = 0
-            var uiMissTicks = 0
             while (isActive) {
                 delay(LEAVE_WATCHDOG_INTERVAL_MS)
                 if (!isSupportedSocialPackage(_currentApp.value)) break
 
                 val active = getForegroundPackageName()
                 if (active.isEmpty()) {
-                    // Null root can happen for a moment while windows change; only a streak counts.
                     emptyWindowTicks++
                     if (emptyWindowTicks >= 3) {
-                        onLeftSupportedApps("")
+                        onLeftSupportedApps("", reason = "other_app")
                         break
                     }
                     continue
@@ -1717,30 +1991,43 @@ class ScrollAccessibilityService : AccessibilityService() {
 
                 if (!isSupportedSocialPackage(active)) {
                     if (isTransientOverlayPackage(active) && !isHomeOrRecentsPackage(active)) continue
-                    onLeftSupportedApps(active)
+                    val reason = if (isHomeOrRecentsPackage(active)) "home" else "other_app"
+                    onLeftSupportedApps(active, reason = reason)
                     break
                 }
 
-                // A supported app is in front. If nothing is showing the overlay, there is nothing to verify.
-                if (!(_isYtShortsActive.value || _isInstaReelsActive.value || _isFbReelsActive.value)) {
-                    uiMissTicks = 0
-                    continue
-                }
-
                 if (FacebookReelsConfig.isSupportedFacebookPackage(active)) {
-                    // Facebook state lives on its own worker thread: verify there.
-                    uiMissTicks = 0
-                    if (_isFbReelsActive.value) fbWorkerHandler?.post { guardFacebookReelsUiOnWorker() }
+                    if (_overlayFbReelsActive.value || fbOverlayPresentSinceMs != null) {
+                        fbWorkerHandler?.post { guardFacebookOverlayOnWorker() }
+                    }
                     continue
                 }
 
-                if (isReelsUiVisibleOrUnknown(active)) {
-                    uiMissTicks = 0
-                } else {
-                    uiMissTicks++
-                    if (uiMissTicks >= 2) {
-                        uiMissTicks = 0
-                        hideOverlayBecauseReelsUiGone(active)
+                val now = System.currentTimeMillis()
+                when {
+                    active.contains("instagram", ignoreCase = true) -> {
+                        if (_overlayInstaReelsActive.value || instaOverlayPresentSinceMs != null) {
+                            val matched = checkInstagramOverlayVisibleOrNull()
+                            if (matched != null) {
+                                updateInstaOverlayOnSnapshot(
+                                    isMatched = matched,
+                                    isScrollEvent = false,
+                                    now = now
+                                )
+                            }
+                        }
+                    }
+                    active.contains("youtube", ignoreCase = true) -> {
+                        if (_overlayYtShortsActive.value || ytOverlayPresentSinceMs != null) {
+                            val matched = checkYouTubeOverlayVisibleOrNull()
+                            if (matched != null) {
+                                updateYtOverlayOnSnapshot(
+                                    isMatched = matched,
+                                    isScrollEvent = false,
+                                    now = now
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1766,81 +2053,37 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Instagram / YouTube: does the live screen still show Reels / Shorts UI?
-     * Returns true when unsure (no root, error), so a hiccup never hides the overlay.
-     */
-    private fun isReelsUiVisibleOrUnknown(pkg: String): Boolean {
-        val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return true
+    /** Returns null when root cannot be read (so a transient hiccup never counts as a miss). */
+    private fun checkInstagramOverlayVisibleOrNull(): Boolean? {
+        val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return null
         return try {
-            val (w, h) = getScreenDimensions()
-            when {
-                pkg.contains("instagram", ignoreCase = true) ->
-                    !_isInstaReelsActive.value || inspectInstagramReelsLayout(root, w, h).isReelsLayout
-                pkg.contains("youtube", ignoreCase = true) -> {
-                    if (!_isYtShortsActive.value) {
-                        true
-                    } else {
-                        val snap = inspectYouTubeShortsLayout(root, w, h)
-                        val bothMissing = !snap.hasReelRecycler && !snap.rightColumn.matched
-                        snap.isShortsLayout || !(bothMissing || snap.hasVisibleEditText)
-                    }
-                }
-                else -> true
+            val rootPkg = try { root.packageName?.toString() ?: "" } catch (_: Exception) { "" }
+            if (rootPkg.isNotEmpty() && !rootPkg.contains("instagram", ignoreCase = true)) {
+                return null
             }
+            val (w, h) = getScreenDimensions()
+            inspectInstagramReelsLayout(root, w, h).isReelsLayout
         } catch (_: Exception) {
-            true
+            null
         } finally {
             safeRecycle(root)
         }
     }
 
-    private fun hideOverlayBecauseReelsUiGone(pkg: String) {
-        if (pkg.contains("instagram", ignoreCase = true)) {
-            transitionToInactive("guard: reels UI gone")
-        } else if (pkg.contains("youtube", ignoreCase = true)) {
-            transitionYtToInactive("guard: shorts UI gone")
-        }
-    }
-
-    private var fbGuardMissTicks = 0
-
-    /** Runs on the Facebook worker thread (the thread that owns fbReelsState). */
-    private fun guardFacebookReelsUiOnWorker() {
-        if (!fbInForeground || isServiceDestroyed || fbReelsState != ReelsState.ACTIVE || fbIsFrozen) {
-            fbGuardMissTicks = 0
-            return
-        }
-        val liveRoot = try { rootInActiveWindow } catch (_: Exception) { null }
-        if (liveRoot == null) return
-        try {
-            val rootPkg = try { liveRoot.packageName?.toString() ?: "" } catch (_: Exception) { "" }
-            if (rootPkg.isNotEmpty() && !FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
-                fbGuardMissTicks = 0
-                transitionFbToInactiveOnWorker("guard: left Facebook ($rootPkg)")
-                return
+    /** Returns null when root cannot be read (so a transient hiccup never counts as a miss). */
+    private fun checkYouTubeOverlayVisibleOrNull(): Boolean? {
+        val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return null
+        return try {
+            val rootPkg = try { root.packageName?.toString() ?: "" } catch (_: Exception) { "" }
+            if (rootPkg.isNotEmpty() && !rootPkg.contains("youtube", ignoreCase = true)) {
+                return null
             }
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = FacebookReelsDetector.evaluate(
-                liveRoot, screenW, screenH, rootPkg.ifEmpty { fbActivePackageName }
-            )
-            if (snapshot.isSheetFrozen) {
-                fbGuardMissTicks = 0
-                return
-            }
-            if (snapshot.isReelsLayout || snapshot.hasConfiguredReelId) {
-                fbGuardMissTicks = 0
-            } else {
-                fbGuardMissTicks++
-                if (fbGuardMissTicks >= 2) {
-                    fbGuardMissTicks = 0
-                    transitionFbToInactiveOnWorker("guard: reels UI gone (${snapshot.debugReason})")
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error in Facebook overlay guard", e)
+            val (w, h) = getScreenDimensions()
+            inspectYouTubeShortsLayout(root, w, h).isShortsLayout
+        } catch (_: Exception) {
+            null
         } finally {
-            safeRecycle(liveRoot)
+            safeRecycle(root)
         }
     }
 
@@ -1875,6 +2118,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 // BUG 2: Scroll with null root is only a transition hint, never drops state to INACTIVE
                 handleYouTubeScrollHint(event, null, now)
             } else {
+                updateYtOverlayOnSnapshot(isMatched = false, isScrollEvent = false, now = now)
                 // BUG 4: Only start 1000ms missing timer; do not reset state or cancel pending polling
                 handleYtLayoutMissing(now, "null rootInActiveWindow")
             }
@@ -1890,6 +2134,13 @@ class ScrollAccessibilityService : AccessibilityService() {
             }
 
             maybeTriggerYouTubeTreeDump(root, snapshot)
+
+            // Separate overlay visibility tracker (300ms stable show, 2 consecutive misses ~200ms hide)
+            updateYtOverlayOnSnapshot(
+                isMatched = snapshot.isShortsLayout,
+                isScrollEvent = isScrollEvent,
+                now = now
+            )
 
             // BUG 2 & BUG 4: On scroll events while ACTIVE, never treat a mid-swipe frame as layout exit
             if (isScrollEvent && ytShortsState == ReelsState.ACTIVE && !snapshot.isShortsLayout) {
@@ -2102,6 +2353,10 @@ class ScrollAccessibilityService : AccessibilityService() {
         ytMissingSinceMs = null
         stopYtPendingCycle()
         updateYtShortsActive(false)
+        if (_overlayYtShortsActive.value) {
+            resetYtOverlayTracking()
+            logReelCount("overlay hide (reason=left_reels, ms=0)")
+        }
         logReelCount(
             "yt state ACTIVE -> INACTIVE ($reason | recentIdentitiesPreserved=${ytRecentCountedIdentities.size})"
         )
@@ -2614,6 +2869,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         fbInForeground = false
         fbReelsState = ReelsState.INACTIVE
         updateFbReelsActive(false)
+        resetFbOverlayTrackingOnWorker()
     }
 
     private fun handleFacebookAccessibilityEvent(event: AccessibilityEvent, packageName: String) {
@@ -2700,8 +2956,16 @@ class ScrollAccessibilityService : AccessibilityService() {
 
         val liveRoot = try { rootInActiveWindow } catch (_: Exception) { null }
         if (liveRoot == null) {
-            if (!isScrollEvent && fbReelsState == ReelsState.ACTIVE && !fbIsFrozen) {
-                scheduleFbInactiveIfMissingOnWorker(now, "null rootInActiveWindow")
+            if (!isScrollEvent) {
+                updateFbOverlayOnSnapshotOnWorker(
+                    isMatched = false,
+                    isSheetFrozen = false,
+                    isScrollEvent = false,
+                    now = now
+                )
+                if (fbReelsState == ReelsState.ACTIVE && !fbIsFrozen) {
+                    scheduleFbInactiveIfMissingOnWorker(now, "null rootInActiveWindow")
+                }
             }
             return
         }
@@ -2722,6 +2986,16 @@ class ScrollAccessibilityService : AccessibilityService() {
 
             // Optional continuous TreeDump when toggle is ON
             maybeTriggerFacebookTreeDump(liveRoot, snapshot)
+
+            // Separate overlay visibility tracker (300ms stable show, 2 consecutive misses ~200ms hide)
+            updateFbOverlayOnSnapshotOnWorker(
+                isMatched = !snapshot.isSheetFrozen &&
+                        snapshot.isReelsLayout &&
+                        snapshot.excludedScreenReason.isEmpty(),
+                isSheetFrozen = snapshot.isSheetFrozen,
+                isScrollEvent = isScrollEvent,
+                now = now
+            )
 
             // Requirement 2: FREEZE state when comments panel, share sheet, or bottom sheet is open
             if (snapshot.isSheetFrozen) {
@@ -2799,6 +3073,125 @@ class ScrollAccessibilityService : AccessibilityService() {
             }
         } catch (e: Exception) {
             Log.e(TAG_SERVICE, "Error processing Facebook Reels accessibility tree", e)
+        } finally {
+            safeRecycle(liveRoot)
+        }
+    }
+
+    private fun updateFbOverlayOnSnapshotOnWorker(
+        isMatched: Boolean,
+        isSheetFrozen: Boolean,
+        isScrollEvent: Boolean,
+        now: Long
+    ) {
+        if (isSheetFrozen) {
+            fbOverlayMissCount = 0
+            fbOverlayFirstMissMs = 0L
+            fbOverlayLastMissMs = 0L
+            return
+        }
+        if (isMatched) {
+            fbOverlayMissCount = 0
+            fbOverlayFirstMissMs = 0L
+            fbOverlayLastMissMs = 0L
+            if (_overlayFbReelsActive.value) {
+                fbOverlayPresentSinceMs = null
+                return
+            }
+            val presentSince = fbOverlayPresentSinceMs
+            if (presentSince == null) {
+                fbOverlayPresentSinceMs = now
+                fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
+                fbWorkerHandler?.postDelayed(fbOverlayShowRunnable, OVERLAY_SHOW_STABLE_MS)
+            } else if (now - presentSince >= OVERLAY_SHOW_STABLE_MS) {
+                fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
+                fbOverlayPresentSinceMs = null
+                updateOverlayFbReelsActive(true)
+                logReelCount("overlay show (reason=reels_stable)")
+            }
+        } else {
+            fbOverlayPresentSinceMs = null
+            fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
+            if (!_overlayFbReelsActive.value) {
+                fbOverlayMissCount = 0
+                return
+            }
+            if (isScrollEvent) return
+            if (fbOverlayMissCount == 0) {
+                fbOverlayMissCount = 1
+                fbOverlayFirstMissMs = now
+                fbOverlayLastMissMs = now
+            } else if (now - fbOverlayLastMissMs >= OVERLAY_MISS_MIN_GAP_MS) {
+                fbOverlayMissCount++
+                fbOverlayLastMissMs = now
+            }
+            if (fbOverlayMissCount >= OVERLAY_HIDE_MISS_THRESHOLD) {
+                val elapsed = (now - fbOverlayFirstMissMs).coerceAtLeast(0L)
+                resetFbOverlayTrackingOnWorker()
+                logReelCount("overlay hide (reason=left_reels, ms=$elapsed)")
+            }
+        }
+    }
+
+    private fun verifyFbOverlayShowOnWorker() {
+        if (!fbInForeground || isServiceDestroyed || _overlayFbReelsActive.value) return
+        val presentSince = fbOverlayPresentSinceMs ?: return
+        val now = System.currentTimeMillis()
+        if (now - presentSince < OVERLAY_SHOW_STABLE_MS) {
+            val remaining = OVERLAY_SHOW_STABLE_MS - (now - presentSince)
+            fbWorkerHandler?.postDelayed(fbOverlayShowRunnable, remaining.coerceAtLeast(25L))
+            return
+        }
+        val liveRoot = try { rootInActiveWindow } catch (_: Exception) { null } ?: return
+        try {
+            val rootPkg = try { liveRoot.packageName?.toString() ?: "" } catch (_: Exception) { "" }
+            val effectivePkg = if (FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
+                rootPkg
+            } else {
+                fbActivePackageName
+            }
+            val (screenW, screenH) = getScreenDimensions()
+            val snapshot = FacebookReelsDetector.evaluate(liveRoot, screenW, screenH, effectivePkg)
+            if (!snapshot.isSheetFrozen && snapshot.isReelsLayout && snapshot.excludedScreenReason.isEmpty()) {
+                fbOverlayPresentSinceMs = null
+                updateOverlayFbReelsActive(true)
+                logReelCount("overlay show (reason=reels_stable)")
+            } else {
+                fbOverlayPresentSinceMs = null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG_SERVICE, "Error verifying Facebook overlay show stability", e)
+        } finally {
+            safeRecycle(liveRoot)
+        }
+    }
+
+    private fun guardFacebookOverlayOnWorker() {
+        if (!fbInForeground || isServiceDestroyed) {
+            resetFbOverlayTrackingOnWorker()
+            return
+        }
+        if (!_overlayFbReelsActive.value && fbOverlayPresentSinceMs == null) return
+        val liveRoot = try { rootInActiveWindow } catch (_: Exception) { null } ?: return
+        try {
+            val rootPkg = try { liveRoot.packageName?.toString() ?: "" } catch (_: Exception) { "" }
+            if (rootPkg.isNotEmpty() && !FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
+                return
+            }
+            val (screenW, screenH) = getScreenDimensions()
+            val snapshot = FacebookReelsDetector.evaluate(
+                liveRoot, screenW, screenH, rootPkg.ifEmpty { fbActivePackageName }
+            )
+            updateFbOverlayOnSnapshotOnWorker(
+                isMatched = !snapshot.isSheetFrozen &&
+                        snapshot.isReelsLayout &&
+                        snapshot.excludedScreenReason.isEmpty(),
+                isSheetFrozen = snapshot.isSheetFrozen,
+                isScrollEvent = false,
+                now = System.currentTimeMillis()
+            )
+        } catch (e: Exception) {
+            Log.e(TAG_SERVICE, "Error in Facebook overlay guard", e)
         } finally {
             safeRecycle(liveRoot)
         }
@@ -2944,6 +3337,10 @@ class ScrollAccessibilityService : AccessibilityService() {
         fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
         stopFbPendingCycleOnWorker()
         updateFbReelsActive(false)
+        if (_overlayFbReelsActive.value) {
+            resetFbOverlayTrackingOnWorker()
+            logReelCount("overlay hide (reason=left_reels, ms=0)")
+        }
         if (wasActive) {
             logReelCount("fb state ACTIVE -> INACTIVE ($reason)")
         }
@@ -3307,6 +3704,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         fbIsFrozen = false
         fbReelsState = ReelsState.INACTIVE
         updateFbReelsActive(false)
+        resetFbOverlayTrackingOnWorker()
         if (!preserveLastCountedIdentity) {
             lastCountedFbReelIdentity = null
             fbRecentCountedIdentities.clear()
@@ -3540,7 +3938,10 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     companion object {
         /** How often the overlay guard re-checks the screen (ms). */
-        private const val LEAVE_WATCHDOG_INTERVAL_MS = 300L
+        private const val LEAVE_WATCHDOG_INTERVAL_MS = 100L
+        private const val OVERLAY_SHOW_STABLE_MS = 300L
+        private const val OVERLAY_MISS_MIN_GAP_MS = 80L
+        private const val OVERLAY_HIDE_MISS_THRESHOLD = 2
         private const val TAG_TREE_DUMP = "TreeDump"
         private const val TAG_REEL_COUNT = "ReelCount"
         private const val TAG_SERVICE = "ScrollService"
@@ -3559,6 +3960,16 @@ class ScrollAccessibilityService : AccessibilityService() {
 
         private val _isFbReelsActive = MutableStateFlow(false)
         val isFbReelsActive: StateFlow<Boolean> = _isFbReelsActive.asStateFlow()
+
+        // Dedicated overlay visibility flags (300ms stable show, 2 consecutive misses ~200ms hide)
+        private val _overlayYtShortsActive = MutableStateFlow(false)
+        val overlayYtShortsActive: StateFlow<Boolean> = _overlayYtShortsActive.asStateFlow()
+
+        private val _overlayInstaReelsActive = MutableStateFlow(false)
+        val overlayInstaReelsActive: StateFlow<Boolean> = _overlayInstaReelsActive.asStateFlow()
+
+        private val _overlayFbReelsActive = MutableStateFlow(false)
+        val overlayFbReelsActive: StateFlow<Boolean> = _overlayFbReelsActive.asStateFlow()
 
         private val _todayTotal = MutableStateFlow(0)
         val todayTotal: StateFlow<Int> = _todayTotal.asStateFlow()
@@ -3624,6 +4035,18 @@ class ScrollAccessibilityService : AccessibilityService() {
 
         fun updateFbReelsActive(active: Boolean) {
             _isFbReelsActive.value = active
+        }
+
+        fun updateOverlayYtShortsActive(active: Boolean) {
+            _overlayYtShortsActive.value = active
+        }
+
+        fun updateOverlayInstaReelsActive(active: Boolean) {
+            _overlayInstaReelsActive.value = active
+        }
+
+        fun updateOverlayFbReelsActive(active: Boolean) {
+            _overlayFbReelsActive.value = active
         }
 
         fun updateLastScrollTime() {

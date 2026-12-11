@@ -332,17 +332,16 @@ fun OverlayScreen(
     val safeScale = overlayScale.coerceIn(0.7f, 1.6f)
 
     val currentApp by ScrollAccessibilityService.currentApp.collectAsState(initial = "")
-    val isYtShortsActive by ScrollAccessibilityService.isYtShortsActive.collectAsState(initial = false)
-    val isInstaReelsActive by ScrollAccessibilityService.isInstaReelsActive.collectAsState(initial = false)
-    val isFbReelsActive by ScrollAccessibilityService.isFbReelsActive.collectAsState(initial = false)
+    val isYtShortsActive by ScrollAccessibilityService.overlayYtShortsActive.collectAsState(initial = false)
+    val isInstaReelsActive by ScrollAccessibilityService.overlayInstaReelsActive.collectAsState(initial = false)
+    val isFbReelsActive by ScrollAccessibilityService.overlayFbReelsActive.collectAsState(initial = false)
 
-    // Show the counter ONLY on YouTube Shorts, Instagram Reels and Facebook Reels.
-    // currentApp is updated instantly on every window change, so on Home / any other app
-    // this becomes false immediately and nothing is drawn.
+    // Show the counter ONLY inside Instagram Reels, Facebook Reels, and YouTube Shorts.
+    // currentApp and overlay*Active are updated immediately on window changes and after 2 consecutive layout misses.
     val isSupportedApp =
-        (currentApp.contains("youtube", ignoreCase = true) && isYtShortsActive) ||
-                (currentApp.contains("instagram", ignoreCase = true) && isInstaReelsActive) ||
-                (currentApp.contains("facebook", ignoreCase = true) && isFbReelsActive)
+        (currentApp.contains("instagram", ignoreCase = true) && isInstaReelsActive) ||
+                (currentApp.contains("facebook", ignoreCase = true) && isFbReelsActive) ||
+                (currentApp.contains("youtube", ignoreCase = true) && isYtShortsActive)
 
     if (!isSupportedApp) {
         Box(modifier = Modifier.size(0.dp))
@@ -366,7 +365,7 @@ fun OverlayScreen(
 
     val overlayAlpha by animateFloatAsState(
         targetValue = if (isVisibleByActivity) overlayTransparency else 0.0f,
-        animationSpec = tween(durationMillis = 500),
+        animationSpec = if (isVisibleByActivity) tween(durationMillis = 80) else snap(),
         label = "overlay_auto_hide_alpha"
     )
 
