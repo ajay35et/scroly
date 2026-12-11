@@ -61,6 +61,7 @@ import com.example.receiver.ScrollResetReceiver
 import com.example.ui.components.BrainMascot
 import com.example.ui.components.MascotMood
 import com.example.ui.components.UpdateDialogHost
+import com.example.ui.components.AccessibilityOffDialogHost
 import com.example.update.UpdateManager
 import com.example.ui.screens.BlocksScreen
 import com.example.ui.screens.DashboardScreen
@@ -298,5 +299,6 @@ fun MainTabbedContainer(
         }
 
         UpdateDialogHost()
+        AccessibilityOffDialogHost()
     }
 }

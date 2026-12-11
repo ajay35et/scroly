@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.ScrollApplication
 import com.example.utils.DebugLogManager
 import kotlinx.coroutines.CoroutineScope
@@ -1685,21 +1686,161 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var leaveWatchdogJob: Job? = null
 
     /**
-     * Safety net: while a social app is the current app, check every 300ms that it is really still the
-     * foreground window. If the user went Home / to another app and an event was missed, hide anyway.
+     * Overlay guard. Runs every 300ms while a social app is the current app and does NOT wait for
+     * accessibility events (a closed / killed app stops sending them).
+     *
+     * 1. Foreground app is not YouTube / Instagram / Facebook -> hide immediately.
+     * 2. No window at all for ~0.9s (app killed, window gone) -> hide.
+     * 3. Foreground app is supported and an overlay flag is on, but its Reels / Shorts UI is not on
+     *    screen for 2 checks in a row (~0.6s) -> hide.
      */
     private fun ensureLeaveWatchdog() {
         if (leaveWatchdogJob?.isActive == true) return
         leaveWatchdogJob = serviceScope.launch {
+            var emptyWindowTicks = 0
+            var uiMissTicks = 0
             while (isActive) {
-                delay(300)
+                delay(LEAVE_WATCHDOG_INTERVAL_MS)
                 if (!isSupportedSocialPackage(_currentApp.value)) break
-                val active = getActiveWindowPackageName()
-                if (active.isEmpty() || isSupportedSocialPackage(active)) continue
-                if (isTransientOverlayPackage(active) && !isHomeOrRecentsPackage(active)) continue
-                onLeftSupportedApps(active)
-                break
+
+                val active = getForegroundPackageName()
+                if (active.isEmpty()) {
+                    // Null root can happen for a moment while windows change; only a streak counts.
+                    emptyWindowTicks++
+                    if (emptyWindowTicks >= 3) {
+                        onLeftSupportedApps("")
+                        break
+                    }
+                    continue
+                }
+                emptyWindowTicks = 0
+
+                if (!isSupportedSocialPackage(active)) {
+                    if (isTransientOverlayPackage(active) && !isHomeOrRecentsPackage(active)) continue
+                    onLeftSupportedApps(active)
+                    break
+                }
+
+                // A supported app is in front. If nothing is showing the overlay, there is nothing to verify.
+                if (!(_isYtShortsActive.value || _isInstaReelsActive.value || _isFbReelsActive.value)) {
+                    uiMissTicks = 0
+                    continue
+                }
+
+                if (FacebookReelsConfig.isSupportedFacebookPackage(active)) {
+                    // Facebook state lives on its own worker thread: verify there.
+                    uiMissTicks = 0
+                    if (_isFbReelsActive.value) fbWorkerHandler?.post { guardFacebookReelsUiOnWorker() }
+                    continue
+                }
+
+                if (isReelsUiVisibleOrUnknown(active)) {
+                    uiMissTicks = 0
+                } else {
+                    uiMissTicks++
+                    if (uiMissTicks >= 2) {
+                        uiMissTicks = 0
+                        hideOverlayBecauseReelsUiGone(active)
+                    }
+                }
             }
+        }
+    }
+
+    /** Package of the window the user is looking at; falls back to the interactive window list. */
+    private fun getForegroundPackageName(): String {
+        val fromRoot = getActiveWindowPackageName()
+        if (fromRoot.isNotEmpty()) return fromRoot
+        return try {
+            val appWindow = windows?.firstOrNull {
+                it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+            }
+            val root = appWindow?.root
+            try {
+                root?.packageName?.toString() ?: ""
+            } finally {
+                safeRecycle(root)
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * Instagram / YouTube: does the live screen still show Reels / Shorts UI?
+     * Returns true when unsure (no root, error), so a hiccup never hides the overlay.
+     */
+    private fun isReelsUiVisibleOrUnknown(pkg: String): Boolean {
+        val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return true
+        return try {
+            val (w, h) = getScreenDimensions()
+            when {
+                pkg.contains("instagram", ignoreCase = true) ->
+                    !_isInstaReelsActive.value || inspectInstagramReelsLayout(root, w, h).isReelsLayout
+                pkg.contains("youtube", ignoreCase = true) -> {
+                    if (!_isYtShortsActive.value) {
+                        true
+                    } else {
+                        val snap = inspectYouTubeShortsLayout(root, w, h)
+                        val bothMissing = !snap.hasReelRecycler && !snap.rightColumn.matched
+                        snap.isShortsLayout || !(bothMissing || snap.hasVisibleEditText)
+                    }
+                }
+                else -> true
+            }
+        } catch (_: Exception) {
+            true
+        } finally {
+            safeRecycle(root)
+        }
+    }
+
+    private fun hideOverlayBecauseReelsUiGone(pkg: String) {
+        if (pkg.contains("instagram", ignoreCase = true)) {
+            transitionToInactive("guard: reels UI gone")
+        } else if (pkg.contains("youtube", ignoreCase = true)) {
+            transitionYtToInactive("guard: shorts UI gone")
+        }
+    }
+
+    private var fbGuardMissTicks = 0
+
+    /** Runs on the Facebook worker thread (the thread that owns fbReelsState). */
+    private fun guardFacebookReelsUiOnWorker() {
+        if (!fbInForeground || isServiceDestroyed || fbReelsState != ReelsState.ACTIVE || fbIsFrozen) {
+            fbGuardMissTicks = 0
+            return
+        }
+        val liveRoot = try { rootInActiveWindow } catch (_: Exception) { null }
+        if (liveRoot == null) return
+        try {
+            val rootPkg = try { liveRoot.packageName?.toString() ?: "" } catch (_: Exception) { "" }
+            if (rootPkg.isNotEmpty() && !FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
+                fbGuardMissTicks = 0
+                transitionFbToInactiveOnWorker("guard: left Facebook ($rootPkg)")
+                return
+            }
+            val (screenW, screenH) = getScreenDimensions()
+            val snapshot = FacebookReelsDetector.evaluate(
+                liveRoot, screenW, screenH, rootPkg.ifEmpty { fbActivePackageName }
+            )
+            if (snapshot.isSheetFrozen) {
+                fbGuardMissTicks = 0
+                return
+            }
+            if (snapshot.isReelsLayout || snapshot.hasConfiguredReelId) {
+                fbGuardMissTicks = 0
+            } else {
+                fbGuardMissTicks++
+                if (fbGuardMissTicks >= 2) {
+                    fbGuardMissTicks = 0
+                    transitionFbToInactiveOnWorker("guard: reels UI gone (${snapshot.debugReason})")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG_SERVICE, "Error in Facebook overlay guard", e)
+        } finally {
+            safeRecycle(liveRoot)
         }
     }
 
@@ -3398,6 +3539,8 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        /** How often the overlay guard re-checks the screen (ms). */
+        private const val LEAVE_WATCHDOG_INTERVAL_MS = 300L
         private const val TAG_TREE_DUMP = "TreeDump"
         private const val TAG_REEL_COUNT = "ReelCount"
         private const val TAG_SERVICE = "ScrollService"
