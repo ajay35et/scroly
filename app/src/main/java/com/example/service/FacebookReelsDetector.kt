@@ -84,7 +84,7 @@ object FacebookReelsConfig {
     const val CAPTION_PREFIX_LENGTH = 40
     const val MAX_TRAVERSAL_NODES = 600
     const val ACTIVE_DEBOUNCE_MS = 300L
-    const val INACTIVE_DEBOUNCE_MS = 1000L
+    const val INACTIVE_DEBOUNCE_MS = 400L
     const val POLL_INTERVAL_MS = 100L
     const val IDENTITY_STABILITY_MS = 300L
     const val PENDING_MAX_WAIT_MS = 2000L

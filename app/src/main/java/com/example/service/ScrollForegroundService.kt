@@ -149,6 +149,9 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         serviceScope.launch {
             val savedX = repository.preferencesManager.overlayXFlow.first()
             val savedY = repository.preferencesManager.overlayYFlow.first()
+            val savedScale = repository.preferencesManager.overlayScaleFlow.first()
+            val savedTransparency = repository.preferencesManager.overlayTransparencyFlow.first()
+            val savedDarkTheme = repository.preferencesManager.overlayDarkThemeFlow.first()
 
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -216,7 +219,12 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
             val composeView = ComposeView(this@ScrollForegroundService).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
                 setContent {
-                    OverlayScreen(repository = repository)
+                    OverlayScreen(
+                        repository = repository,
+                        initialScale = savedScale,
+                        initialTransparency = savedTransparency,
+                        initialDarkTheme = savedDarkTheme
+                    )
                 }
             }
 
@@ -313,8 +321,16 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
 @Composable
 fun OverlayScreen(
-    repository: com.example.data.ScrollRepository
+    repository: com.example.data.ScrollRepository,
+    initialScale: Float = 1.0f,
+    initialTransparency: Float = 0.85f,
+    initialDarkTheme: Boolean = true
 ) {
+    val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = initialTransparency)
+    val overlayScale by repository.preferencesManager.overlayScaleFlow.collectAsState(initial = initialScale)
+    val overlayDarkTheme by repository.preferencesManager.overlayDarkThemeFlow.collectAsState(initial = initialDarkTheme)
+    val safeScale = overlayScale.coerceIn(0.7f, 1.6f)
+
     val currentApp by ScrollAccessibilityService.currentApp.collectAsState(initial = "")
     val isYtShortsActive by ScrollAccessibilityService.isYtShortsActive.collectAsState(initial = false)
     val isInstaReelsActive by ScrollAccessibilityService.isInstaReelsActive.collectAsState(initial = false)
@@ -334,12 +350,8 @@ fun OverlayScreen(
     }
 
     val todayTotal by ScrollAccessibilityService.todayTotal.collectAsState()
-    val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = 0.85f)
-    val overlayScale by repository.preferencesManager.overlayScaleFlow.collectAsState(initial = 1.0f)
-    val overlayDarkTheme by repository.preferencesManager.overlayDarkThemeFlow.collectAsState(initial = true)
     val dailyGoal by ScrollAccessibilityService.dailyGoal.collectAsState()
     val dailyProtectionEnabled by ScrollAccessibilityService.dailyProtectionEnabled.collectAsState()
-    val safeScale = overlayScale.coerceIn(0.7f, 1.6f)
 
     // 10 seconds inactivity auto-hide mechanism
     val lastScrollTime by ScrollAccessibilityService.lastScrollTime.collectAsState()

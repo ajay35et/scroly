@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
@@ -119,7 +120,7 @@ object InstagramReelsConfig {
     // =========================================================================
 
     const val ACTIVE_DEBOUNCE_MS = 300L        // Layout must be present continuously for 300ms -> ACTIVE
-    const val INACTIVE_DEBOUNCE_MS = 1000L     // Layout must be missing continuously for 1000ms -> INACTIVE
+    const val INACTIVE_DEBOUNCE_MS = 400L      // Layout must be missing continuously for 400ms -> INACTIVE
     const val IDENTITY_STABILITY_MS = 400L     // New reel identity must stay stable for 300-500ms
     const val COUNT_COOLDOWN_MS = 700L         // Minimum cooldown between any two counts
     const val FLING_GRACE_MS = 450L            // Unused by counting path (touch interaction events not required)
@@ -310,6 +311,14 @@ class ScrollAccessibilityService : AccessibilityService() {
         val packageName = event.packageName?.toString() ?: ""
         if (packageName.isEmpty()) return
 
+        // Our own floating counter fires accessibility events every time its number changes.
+        // Never treat them as "user switched app". Only our own Activity opening counts as leaving.
+        if (packageName == applicationContext.packageName) {
+            val isOwnActivityOpened = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    event.className?.toString()?.endsWith("Activity") == true
+            if (!isOwnActivityOpened) return
+        }
+
         val isInstagram = packageName.equals(InstagramReelsConfig.PACKAGE_NAME, ignoreCase = true) ||
                 packageName.contains("instagram", ignoreCase = true)
         val isYouTube = packageName.contains("youtube", ignoreCase = true)
@@ -320,6 +329,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             serviceStopJob?.cancel()
             updateCurrentApp(packageName)
             startMonitoringService()
+            ensureLeaveWatchdog()
         } else {
             val isTransientSystemPkg = packageName.contains("systemui", ignoreCase = true) ||
                     packageName.contains("inputmethod", ignoreCase = true)
@@ -332,11 +342,15 @@ class ScrollAccessibilityService : AccessibilityService() {
             // BUG 2 FIX: Never let our own floating overlay window (or any non-focusable overlay/system
             // event) silently reset YouTube Shorts or Facebook Reels state while the target app is still foreground!
             val isOwnOverlayPkg = packageName == applicationContext.packageName
-            if (isOwnOverlayPkg ||
+            // A window switch to Home / Recents / any normal app is authoritative: do not second-guess it
+            // with rootInActiveWindow (it is often still the old app for a few ms).
+            val isTrustedSwitch = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    (isHomeOrRecentsPackage(packageName) || !isTransientOverlayPackage(packageName))
+            if (!isTrustedSwitch && (isOwnOverlayPkg ||
                 ytShortsState == ReelsState.ACTIVE ||
                 ytPresentSinceMs != null ||
                 fbReelsState == ReelsState.ACTIVE ||
-                fbInForeground
+                fbInForeground)
             ) {
                 val activeWindowPkg = getActiveWindowPackageName()
                 if (activeWindowPkg.contains("youtube", ignoreCase = true) ||
@@ -1625,6 +1639,69 @@ class ScrollAccessibilityService : AccessibilityService() {
     // =========================================================================
     // YOUTUBE SHORTS LAYOUT-FINGERPRINT STATE MACHINE & COUNTING ENGINE
     // =========================================================================
+
+    private val homePackages: Set<String> by lazy {
+        try {
+            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.queryIntentActivities(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                .map { it.activityInfo.packageName }
+                .toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    /** Home screen / launcher / Recents screen. */
+    private fun isHomeOrRecentsPackage(pkg: String): Boolean =
+        pkg in homePackages ||
+                pkg.contains("launcher", ignoreCase = true) ||
+                pkg.contains("quickstep", ignoreCase = true) ||
+                pkg.contains("trebuchet", ignoreCase = true)
+
+    /** Keyboard, status bar / notification shade, permission & share dialogs: not "leaving the app". */
+    private fun isTransientOverlayPackage(pkg: String): Boolean =
+        pkg == "android" ||
+                pkg.contains("systemui", ignoreCase = true) ||
+                pkg.contains("inputmethod", ignoreCase = true) ||
+                pkg.contains("permissioncontroller", ignoreCase = true) ||
+                pkg.contains("intentresolver", ignoreCase = true) ||
+                pkg.contains("chooser", ignoreCase = true) ||
+                pkg.startsWith("com.google.android.gms")
+
+    private fun isSupportedSocialPackage(pkg: String): Boolean =
+        pkg.contains("instagram", ignoreCase = true) ||
+                pkg.contains("youtube", ignoreCase = true) ||
+                FacebookReelsConfig.isSupportedFacebookPackage(pkg)
+
+    private fun onLeftSupportedApps(pkg: String) {
+        // currentApp changes first -> overlay hides on the very next frame
+        updateCurrentApp(pkg)
+        resetReelsRuntimeState(preserveLastCountedIdentity = true)
+        resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$pkg")
+        updateYtShortsActive(false)
+        scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$pkg")
+    }
+
+    private var leaveWatchdogJob: Job? = null
+
+    /**
+     * Safety net: while a social app is the current app, check every 300ms that it is really still the
+     * foreground window. If the user went Home / to another app and an event was missed, hide anyway.
+     */
+    private fun ensureLeaveWatchdog() {
+        if (leaveWatchdogJob?.isActive == true) return
+        leaveWatchdogJob = serviceScope.launch {
+            while (isActive) {
+                delay(300)
+                if (!isSupportedSocialPackage(_currentApp.value)) break
+                val active = getActiveWindowPackageName()
+                if (active.isEmpty() || isSupportedSocialPackage(active)) continue
+                if (isTransientOverlayPackage(active) && !isHomeOrRecentsPackage(active)) continue
+                onLeftSupportedApps(active)
+                break
+            }
+        }
+    }
 
     private fun getActiveWindowPackageName(): String {
         val root = try { rootInActiveWindow } catch (_: Exception) { null } ?: return ""
