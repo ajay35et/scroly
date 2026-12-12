@@ -41,9 +41,11 @@ import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
@@ -75,6 +77,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.ScrollApplication
 import com.example.data.ScrollRepository
 import com.example.leaderboard.ApiResult
@@ -105,6 +108,8 @@ import com.example.ui.theme.WarmCardSurface
 import com.example.ui.theme.WarmObsidianBg
 import com.example.ui.theme.WinGreen
 import com.example.ui.theme.WinGreenChipBg
+import com.example.update.UpdateCheckOutcome
+import com.example.update.UpdateManager
 import com.example.utils.DebugLogManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -616,7 +621,83 @@ private fun AccountPreferencesContent(
                 }
             }
 
-            // 5. Collapsible Developer Settings (Diagnostics & Debug TreeDumps)
+            // 5. App Updates (Beta channel & manual check)
+            val betaUpdatesEnabled by repository.preferencesManager.betaUpdatesEnabledFlow.collectAsState(initial = false)
+            val isCheckingUpdates by UpdateManager.isChecking.collectAsState()
+            Column {
+                SettingsGroupHeader("App updates")
+                ScrolyCard(contentPadding = PaddingValues(18.dp)) {
+                    SettingsSwitchRow(
+                        title = "Beta updates",
+                        subtitle = "Get early test versions. May have bugs.",
+                        checked = betaUpdatesEnabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                repository.preferencesManager.setBetaUpdatesEnabled(enabled)
+                            }
+                            UpdateManager.onBetaUpdatesToggled(enabled)
+                        },
+                        icon = Icons.Rounded.Science,
+                        paddingValues = PaddingValues(0.dp),
+                        switchTestTag = "beta_updates_switch"
+                    )
+
+                    HorizontalDivider(color = GlassStrokeSoft, modifier = Modifier.padding(vertical = 14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Installed version",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextWarmGrey
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextWarmWhite,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    ScrolyOutlinedButton(
+                        text = if (isCheckingUpdates) "Checking..." else "Check for updates",
+                        icon = Icons.Rounded.Update,
+                        onClick = {
+                            if (!isCheckingUpdates) {
+                                UpdateManager.checkForUpdate(force = true) { outcome ->
+                                    when (outcome) {
+                                        is UpdateCheckOutcome.UpToDate -> {
+                                            Toast.makeText(
+                                                context,
+                                                "You're on the latest version (v${BuildConfig.VERSION_NAME}).",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                        is UpdateCheckOutcome.Failed -> {
+                                            Toast.makeText(
+                                                context,
+                                                outcome.message,
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                        else -> Unit
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("check_for_updates_button")
+                    )
+                }
+            }
+
+            // 6. Collapsible Developer Settings (Diagnostics & Debug TreeDumps)
             val chevronRotation by animateFloatAsState(
                 targetValue = if (devSettingsExpanded) 180f else 0f,
                 animationSpec = tween(220),
@@ -1117,7 +1198,8 @@ fun SettingsSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     icon: ImageVector,
-    paddingValues: PaddingValues = PaddingValues(16.dp)
+    paddingValues: PaddingValues = PaddingValues(16.dp),
+    switchTestTag: String? = null
 ) {
     Row(
         modifier = Modifier
@@ -1153,7 +1235,8 @@ fun SettingsSwitchRow(
 
         ScrolySwitch(
             checked = checked,
-            onCheckedChange = onCheckedChange
+            onCheckedChange = onCheckedChange,
+            modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier
         )
     }
 }

@@ -8,6 +8,8 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
+import com.example.ScrollApplication
+import com.example.data.PreferencesManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
+import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -32,7 +34,8 @@ data class UpdateInfo(
     val tagName: String,
     val changelog: String,
     val apkUrl: String,
-    val apkSizeBytes: Long
+    val apkSizeBytes: Long,
+    val isPrerelease: Boolean = false
 ) {
     val formattedSizeMb: String
         get() {
@@ -46,6 +49,13 @@ sealed class DownloadState {
     data class Downloading(val progress: Float) : DownloadState()
     data class Ready(val file: File) : DownloadState()
     data class Failed(val message: String) : DownloadState()
+}
+
+sealed class UpdateCheckOutcome {
+    data class UpdateFound(val info: UpdateInfo) : UpdateCheckOutcome()
+    data object UpToDate : UpdateCheckOutcome()
+    data class Failed(val message: String) : UpdateCheckOutcome()
+    data object SkippedRateLimit : UpdateCheckOutcome()
 }
 
 object UpdateManager {
@@ -83,19 +93,64 @@ object UpdateManager {
     private val _download = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val download: StateFlow<DownloadState> = _download.asStateFlow()
 
+    private val _isChecking = MutableStateFlow(false)
+    val isChecking: StateFlow<Boolean> = _isChecking.asStateFlow()
+
     fun init(context: Context) {
         appContext = context.applicationContext
     }
 
-    fun checkForUpdate() {
+    private fun getPreferencesManager(ctx: Context): PreferencesManager {
+        return (ctx.applicationContext as? ScrollApplication)?.preferencesManager
+            ?: PreferencesManager(ctx.applicationContext)
+    }
+
+    private suspend fun notifyOutcome(
+        onFinished: ((UpdateCheckOutcome) -> Unit)?,
+        outcome: UpdateCheckOutcome
+    ) {
+        if (onFinished == null) return
+        withContext(Dispatchers.Main) {
+            onFinished(outcome)
+        }
+    }
+
+    fun onBetaUpdatesToggled(enabled: Boolean) {
+        if (!enabled && _update.value?.isPrerelease == true) {
+            _update.value = null
+            _showPopup.value = false
+            if (_download.value !is DownloadState.Downloading) {
+                _download.value = DownloadState.Idle
+            }
+            appContext?.let { clearPostponedVersion(it) }
+        }
+    }
+
+    fun checkForUpdate(
+        force: Boolean = false,
+        onFinished: ((UpdateCheckOutcome) -> Unit)? = null
+    ) {
         val ctx = appContext ?: return
         if (checkInProgress) return
         if (GITHUB_REPO.isBlank() || !GITHUB_REPO.contains("/")) return
 
         checkInProgress = true
+        _isChecking.value = true
         scope.launch {
             try {
-                val url = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+                val prefs = getPreferencesManager(ctx)
+                val now = System.currentTimeMillis()
+                if (!force) {
+                    val lastCheckMs = prefs.getLastUpdateCheckMs()
+                    if (lastCheckMs > 0L && now - lastCheckMs < UPDATE_CHECK_MIN_INTERVAL_MS) {
+                        Log.d(TAG, "Skipping automatic update check (within 6h rate-limit window)")
+                        notifyOutcome(onFinished, UpdateCheckOutcome.SkippedRateLimit)
+                        return@launch
+                    }
+                }
+
+                val betaEnabled = prefs.isBetaUpdatesEnabled()
+                val url = "https://api.github.com/repos/$GITHUB_REPO/releases?per_page=$RELEASES_PER_PAGE"
                 val request = Request.Builder()
                     .url(url)
                     .header("Accept", "application/vnd.github+json")
@@ -103,21 +158,78 @@ object UpdateManager {
                     .build()
 
                 httpClient.newCall(request).execute().use { response ->
+                    prefs.setLastUpdateCheckMs(System.currentTimeMillis())
+
                     if (!response.isSuccessful) {
-                        Log.d(TAG, "Latest release check returned HTTP ${response.code}")
+                        Log.d(TAG, "Releases check returned HTTP ${response.code}")
+                        notifyOutcome(
+                            onFinished,
+                            UpdateCheckOutcome.Failed("Update check failed (HTTP ${response.code}).")
+                        )
                         return@use
                     }
 
                     val rawBody = response.body?.string().orEmpty()
-                    if (rawBody.isBlank()) return@use
+                    if (rawBody.isBlank()) {
+                        notifyOutcome(onFinished, UpdateCheckOutcome.UpToDate)
+                        return@use
+                    }
 
-                    val json = JSONObject(rawBody)
-                    val tagName = json.optString("tag_name", "").trim()
-                    val cleanRemoteVersion = cleanVersion(tagName)
-                    if (cleanRemoteVersion.isEmpty()) return@use
-
+                    val releases = JSONArray(rawBody)
                     val installedVersion = cleanVersion(BuildConfig.VERSION_NAME)
-                    if (!isRemoteVersionNewer(cleanRemoteVersion, installedVersion)) {
+                    var bestCandidate: UpdateInfo? = null
+
+                    for (i in 0 until releases.length()) {
+                        val release = releases.optJSONObject(i) ?: continue
+                        if (release.optBoolean("draft", false)) continue
+
+                        val isPrerelease = release.optBoolean("prerelease", false)
+                        if (!betaEnabled && isPrerelease) continue
+
+                        val tagName = release.optString("tag_name", "").trim()
+                        val cleanRemoteVersion = cleanVersion(tagName)
+                        if (cleanRemoteVersion.isEmpty()) continue
+
+                        val assets = release.optJSONArray("assets") ?: continue
+                        var apkUrl: String? = null
+                        var apkSize = 0L
+                        for (j in 0 until assets.length()) {
+                            val asset = assets.optJSONObject(j) ?: continue
+                            val name = asset.optString("name", "")
+                            val downloadUrl = asset.optString("browser_download_url", "")
+                            if (name.endsWith(".apk", ignoreCase = true) && downloadUrl.isNotBlank()) {
+                                apkUrl = downloadUrl
+                                apkSize = asset.optLong("size", 0L)
+                                break
+                            }
+                        }
+
+                        if (apkUrl.isNullOrBlank()) {
+                            Log.d(TAG, "Release $tagName has no APK asset, skipping")
+                            continue
+                        }
+
+                        if (compareVersions(cleanRemoteVersion, installedVersion) <= 0) {
+                            continue
+                        }
+
+                        val changelog = release.optString("body", "").trim()
+                        val candidate = UpdateInfo(
+                            versionName = cleanRemoteVersion,
+                            tagName = tagName,
+                            changelog = changelog,
+                            apkUrl = apkUrl,
+                            apkSizeBytes = apkSize,
+                            isPrerelease = isPrerelease
+                        )
+
+                        val currentBest = bestCandidate
+                        if (currentBest == null || compareVersions(candidate.versionName, currentBest.versionName) > 0) {
+                            bestCandidate = candidate
+                        }
+                    }
+
+                    if (bestCandidate == null) {
                         clearPostponedVersion(ctx)
                         cleanupCachedApks(ctx, keepFileName = null)
                         _update.value = null
@@ -125,60 +237,39 @@ object UpdateManager {
                         if (_download.value !is DownloadState.Downloading) {
                             _download.value = DownloadState.Idle
                         }
+                        notifyOutcome(onFinished, UpdateCheckOutcome.UpToDate)
                         return@use
                     }
 
-                    val assets = json.optJSONArray("assets") ?: return@use
-                    var apkUrl: String? = null
-                    var apkSize = 0L
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.optJSONObject(i) ?: continue
-                        val name = asset.optString("name", "")
-                        val downloadUrl = asset.optString("browser_download_url", "")
-                        if (name.endsWith(".apk", ignoreCase = true) && downloadUrl.isNotBlank()) {
-                            apkUrl = downloadUrl
-                            apkSize = asset.optLong("size", 0L)
-                            break
-                        }
-                    }
-
-                    if (apkUrl.isNullOrBlank()) {
-                        Log.d(TAG, "Release $tagName has no APK asset")
-                        return@use
-                    }
-
-                    val changelog = json.optString("body", "").trim()
-                    val info = UpdateInfo(
-                        versionName = cleanRemoteVersion,
-                        tagName = tagName,
-                        changelog = changelog,
-                        apkUrl = apkUrl,
-                        apkSizeBytes = apkSize
-                    )
-
-                    val targetFile = targetApkFile(ctx, cleanRemoteVersion)
+                    val targetFile = targetApkFile(ctx, bestCandidate.versionName)
                     cleanupCachedApks(ctx, keepFileName = targetFile.name)
 
                     if (_download.value !is DownloadState.Downloading) {
-                        if (isCompleteFile(targetFile, apkSize)) {
+                        if (isCompleteFile(targetFile, bestCandidate.apkSizeBytes)) {
                             _download.value = DownloadState.Ready(targetFile)
                         } else {
                             _download.value = DownloadState.Idle
                         }
                     }
 
-                    _update.value = info
+                    _update.value = bestCandidate
                     val postponed = getPostponedVersion(ctx)
-                    if (postponed != cleanRemoteVersion) {
+                    if (force || postponed != bestCandidate.versionName) {
                         _showPopup.value = true
                     }
+                    notifyOutcome(onFinished, UpdateCheckOutcome.UpdateFound(bestCandidate))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to check for updates: ${e.message}")
+                notifyOutcome(
+                    onFinished,
+                    UpdateCheckOutcome.Failed(e.localizedMessage ?: "Failed to check for updates.")
+                )
             } finally {
                 checkInProgress = false
+                _isChecking.value = false
             }
         }
     }
@@ -337,25 +428,105 @@ object UpdateManager {
     }
 
     internal fun isRemoteVersionNewer(remoteVersion: String, currentVersion: String): Boolean {
-        val remoteParts = parseVersionParts(remoteVersion)
-        val currentParts = parseVersionParts(currentVersion)
-        val maxLen = max(remoteParts.size, currentParts.size)
-        for (i in 0 until maxLen) {
-            val r = remoteParts.getOrElse(i) { 0 }
-            val c = currentParts.getOrElse(i) { 0 }
-            if (r != c) return r > c
-        }
-        return false
+        return compareVersions(remoteVersion, currentVersion) > 0
     }
 
-    private fun parseVersionParts(version: String): List<Int> {
-        val cleaned = cleanVersion(version)
-        if (cleaned.isEmpty()) return emptyList()
-        return cleaned.split(".").map { segment ->
-            val numericPrefix = segment.takeWhile { it.isDigit() }
-            numericPrefix.toIntOrNull() ?: 0
+    internal fun compareVersions(aRaw: String, bRaw: String): Int {
+        val a = parseVersion(aRaw)
+        val b = parseVersion(bRaw)
+
+        val maxLen = max(a.numericParts.size, b.numericParts.size)
+        for (i in 0 until maxLen) {
+            val av = a.numericParts.getOrElse(i) { 0 }
+            val bv = b.numericParts.getOrElse(i) { 0 }
+            if (av != bv) return av.compareTo(bv)
         }
+
+        // Equal numeric parts: pre-release < final release (e.g. 1.5-beta.2 < 1.5)
+        if (!a.isPrerelease && b.isPrerelease) return 1
+        if (a.isPrerelease && !b.isPrerelease) return -1
+        if (!a.isPrerelease && !b.isPrerelease) return 0
+
+        if (a.stageRank != b.stageRank) return a.stageRank.compareTo(b.stageRank)
+
+        val maxPreLen = max(a.preNumbers.size, b.preNumbers.size)
+        for (i in 0 until maxPreLen) {
+            val ap = a.preNumbers.getOrElse(i) { 0 }
+            val bp = b.preNumbers.getOrElse(i) { 0 }
+            if (ap != bp) return ap.compareTo(bp)
+        }
+
+        return a.preLabel.compareTo(b.preLabel, ignoreCase = true)
     }
+
+    private data class ParsedVersion(
+        val numericParts: List<Int>,
+        val isPrerelease: Boolean,
+        val stageRank: Int,
+        val preNumbers: List<Int>,
+        val preLabel: String
+    )
+
+    private fun parseVersion(raw: String): ParsedVersion {
+        val cleaned = cleanVersion(raw).substringBefore('+').trim()
+        if (cleaned.isEmpty()) {
+            return ParsedVersion(
+                numericParts = emptyList(),
+                isPrerelease = false,
+                stageRank = Int.MAX_VALUE,
+                preNumbers = emptyList(),
+                preLabel = ""
+            )
+        }
+
+        val dashIndex = cleaned.indexOf('-')
+        val coreStr: String
+        val preStr: String
+        if (dashIndex >= 0) {
+            coreStr = cleaned.substring(0, dashIndex).trim()
+            preStr = cleaned.substring(dashIndex + 1).trim()
+        } else {
+            val firstLetterIdx = cleaned.indexOfFirst { it.isLetter() }
+            if (firstLetterIdx >= 0) {
+                coreStr = cleaned.substring(0, firstLetterIdx).trim().trimEnd('.')
+                preStr = cleaned.substring(firstLetterIdx).trim()
+            } else {
+                coreStr = cleaned
+                preStr = ""
+            }
+        }
+
+        val numericParts = coreStr.split(".")
+            .filter { it.isNotEmpty() }
+            .map { segment ->
+                segment.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+            }
+
+        val isPrerelease = preStr.isNotEmpty()
+        val lowerPre = preStr.lowercase(Locale.US)
+        val stageRank = when {
+            !isPrerelease -> Int.MAX_VALUE
+            lowerPre.contains("alpha") -> 1
+            lowerPre.contains("beta") -> 2
+            lowerPre.contains("rc") -> 3
+            else -> 2
+        }
+        val preNumbers = if (isPrerelease) {
+            PRE_NUMBER_REGEX.findAll(preStr).mapNotNull { it.value.toIntOrNull() }.toList()
+        } else {
+            emptyList()
+        }
+
+        return ParsedVersion(
+            numericParts = numericParts,
+            isPrerelease = isPrerelease,
+            stageRank = stageRank,
+            preNumbers = preNumbers,
+            preLabel = preStr
+        )
+    }
+
+    private val PRE_NUMBER_REGEX = Regex("\\d+")
 
     private fun cleanVersion(raw: String): String {
         return raw.trim().removePrefix("v").removePrefix("V").trim()

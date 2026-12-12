@@ -61,6 +61,10 @@ class PreferencesManager(private val context: Context) {
         val CACHE_DOOMSCROLLER_FULL50 = stringPreferencesKey("cache_doomscroller_full50")
         val CACHE_HOME_HIGHLIGHTS = stringPreferencesKey("cache_home_highlights")
         val CACHE_LAST_WEEK_WINNERS = stringPreferencesKey("cache_last_week_winners")
+
+        // App Updates
+        val BETA_UPDATES_ENABLED = booleanPreferencesKey("betaUpdatesEnabled")
+        val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
     }
 
     val userNameFlow: Flow<String> = context.dataStore.data.map { preferences ->
@@ -382,6 +386,34 @@ class PreferencesManager(private val context: Context) {
             preferences.remove(CACHE_DOOMSCROLLER_FULL50)
             preferences.remove(CACHE_HOME_HIGHLIGHTS)
             preferences.remove(CACHE_LAST_WEEK_WINNERS)
+        }
+    }
+
+    val betaUpdatesEnabledFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[BETA_UPDATES_ENABLED] ?: false
+    }
+
+    val lastUpdateCheckMsFlow: Flow<Long> = context.dataStore.data.map { preferences ->
+        preferences[LAST_UPDATE_CHECK_MS] ?: 0L
+    }
+
+    suspend fun isBetaUpdatesEnabled(): Boolean {
+        return context.dataStore.data.first()[BETA_UPDATES_ENABLED] ?: false
+    }
+
+    suspend fun setBetaUpdatesEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[BETA_UPDATES_ENABLED] = enabled
+        }
+    }
+
+    suspend fun getLastUpdateCheckMs(): Long {
+        return context.dataStore.data.first()[LAST_UPDATE_CHECK_MS] ?: 0L
+    }
+
+    suspend fun setLastUpdateCheckMs(timestampMs: Long) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_UPDATE_CHECK_MS] = timestampMs
         }
     }
 }

@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -43,6 +44,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.ui.theme.BetaOrange
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.GlassStrokeMedium
 import com.example.ui.theme.GlassStrokeSoft
@@ -99,21 +101,58 @@ fun UpdateDialogHost() {
                 Spacer(modifier = Modifier.height(12.dp))
 
                 Text(
-                    text = "New update 🚀",
+                    text = if (info.isPrerelease) "New beta available" else "Update available",
                     style = MaterialTheme.typography.headlineSmall,
                     color = TextPureWhite,
                     fontWeight = FontWeight.ExtraBold,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("update_dialog_title")
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                ScrolyStatusPill(
-                    text = "v${info.versionName} • ${info.formattedSizeMb} MB",
-                    color = GoldPrimary
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ScrolyStatusPill(
+                        text = "v${info.versionName} • ${info.formattedSizeMb} MB",
+                        color = GoldPrimary
+                    )
+                    if (info.isPrerelease) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(BetaOrange.copy(alpha = 0.20f))
+                                .border(1.dp, BetaOrange.copy(alpha = 0.65f), CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("update_beta_badge")
+                        ) {
+                            Text(
+                                text = "BETA",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = BetaOrange,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
+
+                if (info.isPrerelease) {
+                    Text(
+                        text = "This is a test version and may contain bugs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BetaOrange,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .testTag("update_beta_warning")
+                    )
+                }
 
                 val changelogScroll = rememberScrollState()
                 Box(

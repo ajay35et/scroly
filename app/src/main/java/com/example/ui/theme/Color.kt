@@ -55,6 +55,7 @@ val InfoBlue = Color(0xFF528FF0)
 val InfoIndigo = Color(0xFF4468FC)
 val InfoSky = Color(0xFF6692FF)
 val InfoCyan = Color(0xFF73D0FF)
+val BetaOrange = Color(0xFFFF8A24)
 
 // Full-Screen Scene Gradients (Top -> Mid -> Bottom)
 val SceneNightStops = listOf(Color(0xFF0B1133), Color(0xFF131C4D), Color(0xFF22306F))
