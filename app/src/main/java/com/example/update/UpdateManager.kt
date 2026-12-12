@@ -25,7 +25,10 @@ import okhttp3.Request
 import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
@@ -63,8 +66,11 @@ object UpdateManager {
     private const val TAG = "UpdateManager"
     private const val PREFS_NAME = "scroly_update_prefs"
     private const val KEY_POSTPONED_VERSION = "postponed_version"
+    private const val KEY_POSTPONED_DATE = "postponed_date"
     private const val UPDATES_DIR = "updates"
     private const val USER_AGENT = "Scroly-Android"
+    private const val CHECK_THROTTLE_MS = 2L * 60L * 1000L
+    private val DATE_REGEX = Regex("""\d{4}-\d{2}-\d{2}""")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -81,6 +87,9 @@ object UpdateManager {
 
     @Volatile
     private var checkInProgress: Boolean = false
+
+    @Volatile
+    private var lastCheckStartedAtMs: Long = 0L
 
     private var downloadJob: Job? = null
 
@@ -117,11 +126,10 @@ object UpdateManager {
 
     fun onBetaUpdatesToggled(enabled: Boolean) {
         if (!enabled && _update.value?.isPrerelease == true) {
+            if (_download.value is DownloadState.Downloading) return
             _update.value = null
             _showPopup.value = false
-            if (_download.value !is DownloadState.Downloading) {
-                _download.value = DownloadState.Idle
-            }
+            _download.value = DownloadState.Idle
             appContext?.let { clearPostponedVersion(it) }
         }
     }
@@ -134,21 +142,24 @@ object UpdateManager {
         if (checkInProgress) return
         if (GITHUB_REPO.isBlank() || !GITHUB_REPO.contains("/")) return
 
+        val now = System.currentTimeMillis()
+        if (!force && lastCheckStartedAtMs > 0L && now - lastCheckStartedAtMs < CHECK_THROTTLE_MS) {
+            val cachedUpdate = _update.value
+            if (cachedUpdate != null && !_showPopup.value && shouldShowPopupForVersion(ctx, cachedUpdate.versionName)) {
+                _showPopup.value = true
+            }
+            if (onFinished != null) {
+                scope.launch { notifyOutcome(onFinished, UpdateCheckOutcome.SkippedRateLimit) }
+            }
+            return
+        }
+
+        lastCheckStartedAtMs = now
         checkInProgress = true
         _isChecking.value = true
         scope.launch {
             try {
                 val prefs = getPreferencesManager(ctx)
-                val now = System.currentTimeMillis()
-                if (!force) {
-                    val lastCheckMs = prefs.getLastUpdateCheckMs()
-                    if (lastCheckMs > 0L && now - lastCheckMs < UPDATE_CHECK_MIN_INTERVAL_MS) {
-                        Log.d(TAG, "Skipping automatic update check (within 6h rate-limit window)")
-                        notifyOutcome(onFinished, UpdateCheckOutcome.SkippedRateLimit)
-                        return@launch
-                    }
-                }
-
                 val betaEnabled = prefs.isBetaUpdatesEnabled()
                 val url = "https://api.github.com/repos/$GITHUB_REPO/releases?per_page=$RELEASES_PER_PAGE"
                 val request = Request.Builder()
@@ -158,8 +169,6 @@ object UpdateManager {
                     .build()
 
                 httpClient.newCall(request).execute().use { response ->
-                    prefs.setLastUpdateCheckMs(System.currentTimeMillis())
-
                     if (!response.isSuccessful) {
                         Log.d(TAG, "Releases check returned HTTP ${response.code}")
                         notifyOutcome(
@@ -229,38 +238,68 @@ object UpdateManager {
                         }
                     }
 
+                    // Never change download state or close popup while a download is running
+                    if (_download.value is DownloadState.Downloading) {
+                        val currentUpdate = _update.value
+                        if (bestCandidate != null && (currentUpdate == null || currentUpdate.versionName == bestCandidate.versionName)) {
+                            notifyOutcome(onFinished, UpdateCheckOutcome.UpdateFound(currentUpdate ?: bestCandidate))
+                        } else if (bestCandidate != null) {
+                            notifyOutcome(onFinished, UpdateCheckOutcome.UpdateFound(bestCandidate))
+                        } else {
+                            notifyOutcome(onFinished, UpdateCheckOutcome.UpToDate)
+                        }
+                        return@use
+                    }
+
                     if (bestCandidate == null) {
                         clearPostponedVersion(ctx)
                         cleanupCachedApks(ctx, keepFileName = null)
                         _update.value = null
                         _showPopup.value = false
-                        if (_download.value !is DownloadState.Downloading) {
-                            _download.value = DownloadState.Idle
-                        }
+                        _download.value = DownloadState.Idle
                         notifyOutcome(onFinished, UpdateCheckOutcome.UpToDate)
+                        return@use
+                    }
+
+                    val existing = _update.value
+                    val isSameVersionAlreadyLoaded = existing != null &&
+                        existing.versionName == bestCandidate.versionName &&
+                        existing.isPrerelease == bestCandidate.isPrerelease &&
+                        existing.apkUrl == bestCandidate.apkUrl
+
+                    if (isSameVersionAlreadyLoaded) {
+                        if (!_showPopup.value && (force || shouldShowPopupForVersion(ctx, bestCandidate.versionName))) {
+                            _showPopup.value = true
+                        }
+                        notifyOutcome(onFinished, UpdateCheckOutcome.UpdateFound(existing!!))
                         return@use
                     }
 
                     val targetFile = targetApkFile(ctx, bestCandidate.versionName)
                     cleanupCachedApks(ctx, keepFileName = targetFile.name)
 
-                    if (_download.value !is DownloadState.Downloading) {
-                        if (isCompleteFile(targetFile, bestCandidate.apkSizeBytes)) {
-                            _download.value = DownloadState.Ready(targetFile)
-                        } else {
-                            _download.value = DownloadState.Idle
-                        }
+                    _download.value = if (isCompleteFile(targetFile, bestCandidate.apkSizeBytes)) {
+                        DownloadState.Ready(targetFile)
+                    } else {
+                        DownloadState.Idle
                     }
 
                     _update.value = bestCandidate
-                    val postponed = getPostponedVersion(ctx)
-                    if (force || postponed != bestCandidate.versionName) {
+                    if (force || shouldShowPopupForVersion(ctx, bestCandidate.versionName)) {
                         _showPopup.value = true
                     }
                     notifyOutcome(onFinished, UpdateCheckOutcome.UpdateFound(bestCandidate))
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: IOException) {
+                // Do not throttle when a check fails with a network error so next resume can retry
+                lastCheckStartedAtMs = 0L
+                Log.w(TAG, "Network error checking for updates: ${e.message}")
+                notifyOutcome(
+                    onFinished,
+                    UpdateCheckOutcome.Failed(e.localizedMessage ?: "Network error while checking for updates.")
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to check for updates: ${e.message}")
                 notifyOutcome(
@@ -418,6 +457,7 @@ object UpdateManager {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_POSTPONED_VERSION, version)
+            .putString(KEY_POSTPONED_DATE, todayLocalDateString())
             .apply()
     }
 
@@ -545,15 +585,36 @@ object UpdateManager {
         return if (expectedSizeBytes > 0L) len == expectedSizeBytes else true
     }
 
-    private fun getPostponedVersion(ctx: Context): String? {
-        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_POSTPONED_VERSION, null)
+    private fun shouldShowPopupForVersion(ctx: Context, foundVersion: String): Boolean {
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val postponedVersion = prefs.getString(KEY_POSTPONED_VERSION, null)
+        val postponedDate = prefs.getString(KEY_POSTPONED_DATE, null)
+
+        if (postponedVersion.isNullOrBlank() || postponedVersion != foundVersion) {
+            return true
+        }
+        if (postponedDate.isNullOrBlank() || !DATE_REGEX.matches(postponedDate)) {
+            return true
+        }
+        return postponedDate != todayLocalDateString()
+    }
+
+    private fun todayLocalDateString(): String {
+        val cal = Calendar.getInstance(TimeZone.getDefault(), Locale.US)
+        return String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH)
+        )
     }
 
     private fun clearPostponedVersion(ctx: Context) {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(KEY_POSTPONED_VERSION)
+            .remove(KEY_POSTPONED_DATE)
             .apply()
     }
 
