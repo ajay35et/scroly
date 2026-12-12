@@ -6,8 +6,8 @@ import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import android.view.Gravity
-import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -15,23 +15,17 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
@@ -46,14 +40,16 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import com.example.ScrollApplication
-import com.example.data.DailyScroll
 import com.example.ui.components.AnimatedBrain
 import com.example.ui.components.brainLevelFor
 import com.example.ui.components.mascotMoodFor
 import com.example.ui.theme.GroteskFontFamily
 import com.example.ui.theme.ScrolyTextStyles
+import com.example.utils.DebugLogManager
 import com.example.utils.MotivationalMessages
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 
 class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
@@ -68,15 +64,35 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
+    private var overlayComposeView: ComposeView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var isOverlayAdded = false
+    private var isServiceDestroyed = false
 
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val fileLogDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    private var latestScale = 1.0f
+    private var latestTransparency = 0.85f
+    private var latestDarkTheme = true
 
     private var activeMinutes = 0
     private var timerJob: Job? = null
+    private var visibilityJob: Job? = null
+    private var prefsJob: Job? = null
+
+    private data class OverlayVisibilityState(
+        val shouldShow: Boolean,
+        val currentApp: String,
+        val instaActive: Boolean,
+        val fbActive: Boolean,
+        val ytActive: Boolean
+    )
 
     companion object {
+        private const val TAG_OVERLAY_WINDOW = "OverlayWindow"
         const val NOTIFICATION_ID = 888
         const val CHANNEL_ID = "scroll_guardian_monitor_channel"
         private var isServiceRunning = false
@@ -88,6 +104,7 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     override fun onCreate() {
         super.onCreate()
         isServiceRunning = true
+        isServiceDestroyed = false
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
@@ -149,11 +166,13 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         serviceScope.launch {
             val savedX = repository.preferencesManager.overlayXFlow.first()
             val savedY = repository.preferencesManager.overlayYFlow.first()
-            val savedScale = repository.preferencesManager.overlayScaleFlow.first()
-            val savedTransparency = repository.preferencesManager.overlayTransparencyFlow.first()
-            val savedDarkTheme = repository.preferencesManager.overlayDarkThemeFlow.first()
+            latestScale = repository.preferencesManager.overlayScaleFlow.first()
+            latestTransparency = repository.preferencesManager.overlayTransparencyFlow.first()
+            latestDarkTheme = repository.preferencesManager.overlayDarkThemeFlow.first()
 
-            val params = WindowManager.LayoutParams(
+            if (isServiceDestroyed) return@launch
+
+            layoutParams = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
@@ -168,84 +187,188 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                 y = savedY
             }
 
-            layoutParams = params
+            prefsJob?.cancel()
+            prefsJob = serviceScope.launch {
+                launch {
+                    repository.preferencesManager.overlayScaleFlow.collect { latestScale = it }
+                }
+                launch {
+                    repository.preferencesManager.overlayTransparencyFlow.collect { latestTransparency = it }
+                }
+                launch {
+                    repository.preferencesManager.overlayDarkThemeFlow.collect { latestDarkTheme = it }
+                }
+            }
 
-            val container = object : android.widget.FrameLayout(this@ScrollForegroundService) {
-                private var initialX = 0
-                private var initialY = 0
-                private var initialTouchX = 0f
-                private var initialTouchY = 0f
-                private var isDragging = false
+            observeOverlayVisibility()
+        }
+    }
 
-                override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                    when (event.action) {
-                        MotionEvent.ACTION_DOWN -> {
-                            initialX = params.x
-                            initialY = params.y
-                            initialTouchX = event.rawX
-                            initialTouchY = event.rawY
-                            isDragging = false
-                            return true
-                        }
-                        MotionEvent.ACTION_MOVE -> {
-                            val dx = (event.rawX - initialTouchX).toInt()
-                            val dy = (event.rawY - initialTouchY).toInt()
-                            if (isDragging || Math.abs(dx) > 5 || Math.abs(dy) > 5) {
-                                isDragging = true
-                                params.x = initialX + dx
-                                params.y = initialY + dy
-                                try {
-                                    windowManager?.updateViewLayout(this, params)
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
-                                }
-                            }
-                            return true
-                        }
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            if (isDragging) {
-                                serviceScope.launch {
-                                    repository.preferencesManager.setOverlayPosition(params.x, params.y)
-                                }
-                            }
-                            isDragging = false
-                            return true
-                        }
+    private fun observeOverlayVisibility() {
+        visibilityJob?.cancel()
+        visibilityJob = serviceScope.launch {
+            combine(
+                ScrollAccessibilityService.currentApp,
+                ScrollAccessibilityService.overlayInstaReelsActive,
+                ScrollAccessibilityService.overlayFbReelsActive,
+                ScrollAccessibilityService.overlayYtShortsActive
+            ) { currentApp, instaActive, fbActive, ytActive ->
+                val shouldShow =
+                    (currentApp.contains("instagram", ignoreCase = true) && instaActive) ||
+                        (currentApp.contains("facebook", ignoreCase = true) && fbActive) ||
+                        (currentApp.contains("youtube", ignoreCase = true) && ytActive)
+                OverlayVisibilityState(
+                    shouldShow = shouldShow,
+                    currentApp = currentApp,
+                    instaActive = instaActive,
+                    fbActive = fbActive,
+                    ytActive = ytActive
+                )
+            }.distinctUntilChanged().collect { state ->
+                if (isServiceDestroyed) return@collect
+                if (state.shouldShow) {
+                    if (!isOverlayAdded && showOverlayWindow()) {
+                        logOverlayWindowTransition(visible = true, state = state)
                     }
-                    return super.dispatchTouchEvent(event)
+                } else {
+                    if (isOverlayAdded) {
+                        hideOverlayWindow()
+                        logOverlayWindowTransition(visible = false, state = state)
+                    }
                 }
             }
+        }
+    }
 
-            val composeView = ComposeView(this@ScrollForegroundService).apply {
-                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-                setContent {
-                    OverlayScreen(
-                        repository = repository,
-                        initialScale = savedScale,
-                        initialTransparency = savedTransparency,
-                        initialDarkTheme = savedDarkTheme
-                    )
+    private fun showOverlayWindow(): Boolean {
+        if (isServiceDestroyed || isOverlayAdded || overlayView != null) return false
+        val params = layoutParams ?: return false
+        val wm = windowManager ?: return false
+        val repository = (application as ScrollApplication).repository
+
+        val container = object : android.widget.FrameLayout(this@ScrollForegroundService) {
+            private var initialX = 0
+            private var initialY = 0
+            private var initialTouchX = 0f
+            private var initialTouchY = 0f
+            private var isDragging = false
+
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        initialX = params.x
+                        initialY = params.y
+                        initialTouchX = event.rawX
+                        initialTouchY = event.rawY
+                        isDragging = false
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - initialTouchX).toInt()
+                        val dy = (event.rawY - initialTouchY).toInt()
+                        if (isDragging || Math.abs(dx) > 5 || Math.abs(dy) > 5) {
+                            isDragging = true
+                            params.x = initialX + dx
+                            params.y = initialY + dy
+                            try {
+                                if (isOverlayAdded && overlayView === this) {
+                                    windowManager?.updateViewLayout(this, params)
+                                }
+                            } catch (e: Exception) {
+                                Log.e(TAG_OVERLAY_WINDOW, "Error updating overlay position", e)
+                            }
+                        }
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (isDragging) {
+                            serviceScope.launch {
+                                repository.preferencesManager.setOverlayPosition(params.x, params.y)
+                            }
+                        }
+                        isDragging = false
+                        return true
+                    }
                 }
+                return super.dispatchTouchEvent(event)
             }
+        }
 
-            container.addView(composeView)
+        val composeView = ComposeView(this@ScrollForegroundService).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            setContent {
+                OverlayScreen(
+                    repository = repository,
+                    initialScale = latestScale,
+                    initialTransparency = latestTransparency,
+                    initialDarkTheme = latestDarkTheme
+                )
+            }
+        }
+
+        container.addView(composeView)
+
+        // Crucial: Set lifecycle, viewModelStore, and savedState owners on the root container of the Window
+        container.setViewTreeLifecycleOwner(this@ScrollForegroundService)
+        container.setViewTreeViewModelStoreOwner(this@ScrollForegroundService)
+        container.setViewTreeSavedStateRegistryOwner(this@ScrollForegroundService)
+
+        // Also set them on the child ComposeView for absolute compatibility
+        composeView.setViewTreeLifecycleOwner(this@ScrollForegroundService)
+        composeView.setViewTreeViewModelStoreOwner(this@ScrollForegroundService)
+        composeView.setViewTreeSavedStateRegistryOwner(this@ScrollForegroundService)
+
+        return try {
+            wm.addView(container, params)
             overlayView = container
-
-            // Crucial: Set lifecycle, viewModelStore, and savedState owners on the root container of the Window
-            container.setViewTreeLifecycleOwner(this@ScrollForegroundService)
-            container.setViewTreeViewModelStoreOwner(this@ScrollForegroundService)
-            container.setViewTreeSavedStateRegistryOwner(this@ScrollForegroundService)
-
-            // Also set them on the child ComposeView for absolute compatibility
-            composeView.setViewTreeLifecycleOwner(this@ScrollForegroundService)
-            composeView.setViewTreeViewModelStoreOwner(this@ScrollForegroundService)
-            composeView.setViewTreeSavedStateRegistryOwner(this@ScrollForegroundService)
-
+            overlayComposeView = composeView
+            isOverlayAdded = true
+            true
+        } catch (e: Exception) {
+            Log.e(TAG_OVERLAY_WINDOW, "Error adding overlay window", e)
             try {
-                windowManager?.addView(overlayView, params)
-            } catch (e: Exception) {
-                e.printStackTrace()
+                composeView.disposeComposition()
+            } catch (_: Exception) {
             }
+            overlayView = null
+            overlayComposeView = null
+            isOverlayAdded = false
+            false
+        }
+    }
+
+    private fun hideOverlayWindow() {
+        val viewToRemove = overlayView
+        val composeToDispose = overlayComposeView
+        val wasAdded = isOverlayAdded
+        overlayView = null
+        overlayComposeView = null
+        isOverlayAdded = false
+
+        if (!wasAdded || viewToRemove == null) return
+
+        try {
+            composeToDispose?.disposeComposition()
+        } catch (_: Exception) {
+        }
+        try {
+            windowManager?.removeView(viewToRemove)
+        } catch (e: Exception) {
+            Log.e(TAG_OVERLAY_WINDOW, "Error removing overlay window", e)
+        }
+    }
+
+    private fun logOverlayWindowTransition(visible: Boolean, state: OverlayVisibilityState) {
+        val label = if (visible) "VISIBLE (addView)" else "GONE (removeView)"
+        val appLabel = state.currentApp.ifEmpty { "none" }
+        val params = layoutParams
+        val posLabel = if (params != null) "(${params.x},${params.y})" else "(unset)"
+        val message = "overlay window $label | app=$appLabel | ig=${state.instaActive} yt=${state.ytActive} fb=${state.fbActive} | pos=$posLabel"
+        Log.d(TAG_OVERLAY_WINDOW, message)
+        val appCtx = applicationContext ?: return
+        val timestamp = DebugLogManager.currentTimestamp()
+        serviceScope.launch(fileLogDispatcher) {
+            DebugLogManager.appendReelCount(appCtx, "[$timestamp] $message\n")
         }
     }
 
@@ -302,19 +425,28 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
     override fun onDestroy() {
         isServiceRunning = false
+        isServiceDestroyed = true
+        visibilityJob?.cancel()
+        visibilityJob = null
+        prefsJob?.cancel()
+        prefsJob = null
         timerJob?.cancel()
+        timerJob = null
+        if (isOverlayAdded) {
+            hideOverlayWindow()
+            val appCtx = applicationContext
+            if (appCtx != null) {
+                val timestamp = DebugLogManager.currentTimestamp()
+                DebugLogManager.appendReelCount(
+                    appCtx,
+                    "[$timestamp] overlay window GONE (removeView) | reason=service_destroyed\n"
+                )
+            }
+        }
         serviceJob.cancel()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
-
-        overlayView?.let {
-            try {
-                windowManager?.removeView(it)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
         super.onDestroy()
     }
 }

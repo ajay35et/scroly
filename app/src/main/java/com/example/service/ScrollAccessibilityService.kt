@@ -51,6 +51,7 @@ object InstagramReelsConfig {
     // =========================================================================
 
     const val REELS_PAGER_ID = "com.instagram.android:id/clips_viewer_view_pager"
+    const val COMMENT_THREAD_EDITTEXT_ID = "com.instagram.android:id/layout_comment_thread_edittext"
     const val USERNAME_VIEW_ID = "com.instagram.android:id/clips_author_username"
     const val PROFILE_ICON_VIEW_ID = "com.instagram.android:id/clips_author_profile_pic"
     const val CAPTION_VIEW_ID = "com.instagram.android:id/clips_caption_component"
@@ -119,6 +120,11 @@ object InstagramReelsConfig {
     // Reels player never shows a visible EditText; Share sheet, Search, and DMs do.
     const val EXCLUDE_IF_EDIT_TEXT_VISIBLE = true
 
+    // Bottom navigation bar tab exclusion (prevents Home / Search / Profile from matching Reels)
+    const val BOTTOM_BAR_MIN_TOP_FRAC = 0.86f
+    const val BOTTOM_BAR_Y_TOLERANCE = 0.035f
+    const val BOTTOM_BAR_MIN_TABS = 3
+
     // =========================================================================
     // 3. STATE MACHINE & COUNTING TIMING CONSTANTS
     // =========================================================================
@@ -175,16 +181,42 @@ class ScrollAccessibilityService : AccessibilityService() {
         val text: String
     )
 
+    private data class IgNavTabCandidate(
+        val leftFrac: Float,
+        val centerYFrac: Float,
+        val isSelected: Boolean,
+        val label: String
+    )
+
     private data class ReelsLayoutSnapshot(
         val isReelsLayout: Boolean,
         val hasBottomLeftCreator: Boolean,
         val hasRightActionColumn: Boolean,
         val hasVisibleEditText: Boolean = false,
         val hasExcludedScreenId: Boolean = false,
+        val hasVisibleClipsPager: Boolean = false,
+        val clipsPagerWidthFrac: Float = 0f,
+        val clipsPagerHeightFrac: Float = 0f,
+        val hasFullScreenClipsPager: Boolean = false,
+        val hasCommentThreadEditText: Boolean = false,
+        val selectedNonReelsTab: String = "",
         val isTransitioning: Boolean,
         val identity: ReelIdentity,
         val debugReason: String
-    )
+    ) {
+        val isOverlayReelsVisible: Boolean
+            get() = isReelsLayout &&
+                hasFullScreenClipsPager &&
+                !hasCommentThreadEditText &&
+                selectedNonReelsTab.isEmpty()
+
+        fun overlayDebugMetrics(): String {
+            val wPct = (clipsPagerWidthFrac * 100f).toInt()
+            val hPct = (clipsPagerHeightFrac * 100f).toInt()
+            val tab = selectedNonReelsTab.ifEmpty { "none" }
+            return "container=${wPct}%x${hPct}% | rightCol=$hasRightActionColumn | logo=false | selectedTab=$tab"
+        }
+    }
 
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
@@ -307,7 +339,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         val root: AccessibilityNodeInfo
     )
 
-    // Separate overlay visibility tracking (show after 300ms stable, hide immediately on possible exit + verify mode)
+    // Separate overlay visibility tracking (show after 300ms stable; hide immediately on miss/exit)
     private var instaOverlayPresentSinceMs: Long? = null
     private var instaOverlayPendingShowJob: Job? = null
 
@@ -319,11 +351,6 @@ class ScrollAccessibilityService : AccessibilityService() {
     private val fbOverlayShowRunnable = Runnable { verifyFbOverlayShowOnWorker() }
 
     private var overlayGuardJob: Job? = null
-    @Volatile
-    private var overlayVerifyPlatform: SocialPlatform? = null
-    private var overlayVerifyStartedAtMs: Long = 0L
-    private var overlayVerifyReason: String = ""
-    private var overlayVerifyConfirmTicks: Int = 0
     private var overlayGuardNullTicks: Int = 0
     private var overlayGuardFirstNullMs: Long = 0L
     @Volatile
@@ -412,16 +439,15 @@ class ScrollAccessibilityService : AccessibilityService() {
                     }
 
                     val topPlatform = platformOf(topPkg)
-                    if (overlayVerifyPlatform != null) {
-                        overlayVerifyConfirmTicks = 0
-                        ensureOverlayGuardRunning()
-                    } else if (hasAnyVisibleOverlay() && topPlatform != null) {
-                        val visiblePlatform = currentVisibleOverlayPlatform() ?: topPlatform
-                        triggerPossibleExit(
-                            reason = "window changed",
+                    val visiblePlatform = currentVisibleOverlayPlatform()
+                    if (visiblePlatform != null && topPlatform != null && visiblePlatform != topPlatform) {
+                        hideOverlayForPlatform(
                             platform = visiblePlatform,
+                            reason = "other app",
                             packageName = topPkg
                         )
+                    } else if (hasAnyVisibleOverlay()) {
+                        ensureOverlayGuardRunning()
                     }
 
                     packageName = topPkg
@@ -430,7 +456,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 }
             } else {
                 // Top window unreadable (null). If a non-supported app explicitly fired a window change,
-                // hide immediately; otherwise let the 100ms guard count up to 3 null checks before hiding.
+                // hide immediately; otherwise let the 100ms guard hide after 2 consecutive null checks.
                 if (eventPkg.isNotEmpty() &&
                     !isSupportedSocialPackage(eventPkg) &&
                     !isTransientOverlayPackage(eventPkg)
@@ -441,7 +467,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                     }
                     return
                 }
-                if (hasAnyVisibleOverlay() || overlayVerifyPlatform != null) {
+                if (hasAnyVisibleOverlay()) {
                     ensureOverlayGuardRunning()
                 }
                 if (packageName.isEmpty()) return
@@ -460,7 +486,7 @@ class ScrollAccessibilityService : AccessibilityService() {
 
             val topWindow = getTopApplicationWindow()
             if (topWindow == null) {
-                if (hasAnyVisibleOverlay() || overlayVerifyPlatform != null) {
+                if (hasAnyVisibleOverlay()) {
                     ensureOverlayGuardRunning()
                 }
                 return
@@ -480,7 +506,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         // Package is IG / YT / FB: verify the real top application window from `windows`
         val topWindow = getTopApplicationWindow()
         if (topWindow == null) {
-            if (hasAnyVisibleOverlay() || overlayVerifyPlatform != null) {
+            if (hasAnyVisibleOverlay()) {
                 ensureOverlayGuardRunning()
             }
             return
@@ -493,10 +519,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
         if (!isSupportedSocialPackage(topPkg)) {
             safeRecycle(topWindow.root)
-            if (isSupportedSocialPackage(_currentApp.value) ||
-                hasAnyVisibleOverlay() ||
-                overlayVerifyPlatform != null
-            ) {
+            if (isSupportedSocialPackage(_currentApp.value) || hasAnyVisibleOverlay()) {
                 onLeftSupportedApps(topPkg, reason = "other app", elapsedMs = 0L)
             }
             return
@@ -509,7 +532,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         serviceStopJob?.cancel()
         updateCurrentApp(topPkg)
         startMonitoringService()
-        if (hasAnyVisibleOverlay() || overlayVerifyPlatform != null) {
+        if (hasAnyVisibleOverlay()) {
             ensureOverlayGuardRunning()
         }
 
@@ -556,8 +579,9 @@ class ScrollAccessibilityService : AccessibilityService() {
 
             // Throttle tree inspection on rapid content-change bursts, but never skip scroll/window transitions.
             val now = System.currentTimeMillis()
-            val isScrollEvent = event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
-            val isHighPriorityEvent = isWindowStateChanged || isScrollEvent
+            val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+            val isHighPriorityEvent = isWindowStateChanged || isScrollEvent ||
+                (isWindowsChanged && hasAnyVisibleOverlay())
             if (!isHighPriorityEvent && now - lastTreeScanTimeMs < InstagramReelsConfig.TREE_SCAN_MIN_INTERVAL_MS) {
                 return
             }
@@ -574,18 +598,29 @@ class ScrollAccessibilityService : AccessibilityService() {
             // STEP 1: On-demand TreeDump when Instagram Reels is open
             maybeTriggerTreeDump(root, snapshot)
 
-            // Separate overlay visibility tracker (300ms stable show; immediate hide + verify on miss)
-            if (isWindowStateChanged && !snapshot.isReelsLayout && _overlayInstaReelsActive.value) {
-                triggerPossibleExit(
-                    reason = "window changed",
+            // Separate overlay visibility tracker (300ms stable show; immediate hide on miss)
+            val metrics = snapshot.overlayDebugMetrics()
+            val hasLargePlayerContainer = snapshot.hasFullScreenClipsPager &&
+                !snapshot.hasExcludedScreenId &&
+                !snapshot.hasVisibleEditText &&
+                !snapshot.hasCommentThreadEditText &&
+                snapshot.selectedNonReelsTab.isEmpty()
+
+            if (isWindowStateChanged && !snapshot.isOverlayReelsVisible) {
+                hideOverlayForPlatform(
                     platform = SocialPlatform.INSTAGRAM,
-                    packageName = topPkg
+                    reason = "window changed (${snapshot.debugReason})",
+                    packageName = topPkg,
+                    debugMetrics = metrics
                 )
             } else {
                 updateInstaOverlayOnSnapshot(
-                    isMatched = snapshot.isReelsLayout,
+                    isMatched = snapshot.isOverlayReelsVisible,
                     isScrollEvent = isScrollEvent,
+                    hasLargePlayerContainer = hasLargePlayerContainer,
                     packageName = topPkg,
+                    debugMetrics = metrics,
+                    missReason = snapshot.debugReason,
                     now = now
                 )
             }
@@ -873,12 +908,18 @@ class ScrollAccessibilityService : AccessibilityService() {
         val usernameCandidates = ArrayList<NodeCandidate>()
         val captionCandidates = ArrayList<NodeCandidate>()
         val rightColumnCandidates = ArrayList<NodeCandidate>()
+        val bottomTabCandidates = ArrayList<IgNavTabCandidate>()
 
         val exactLikeFound = BooleanArray(1)
         val exactCommentFound = BooleanArray(1)
         val exactShareFound = BooleanArray(1)
         val hasVisibleEditText = BooleanArray(1)
         val hasExcludedId = BooleanArray(1)
+        val hasVisibleClipsPager = BooleanArray(1)
+        val bestPagerArea = FloatArray(1)
+        val bestPagerWFrac = FloatArray(1)
+        val bestPagerHFrac = FloatArray(1)
+        val hasCommentThreadEditText = BooleanArray(1)
 
         collectLayoutCandidates(
             node = root,
@@ -888,12 +929,24 @@ class ScrollAccessibilityService : AccessibilityService() {
             usernameCandidates = usernameCandidates,
             captionCandidates = captionCandidates,
             rightColumnCandidates = rightColumnCandidates,
+            bottomTabCandidates = bottomTabCandidates,
             exactLikeFound = exactLikeFound,
             exactCommentFound = exactCommentFound,
             exactShareFound = exactShareFound,
             hasVisibleEditText = hasVisibleEditText,
-            hasExcludedId = hasExcludedId
+            hasExcludedId = hasExcludedId,
+            hasVisibleClipsPager = hasVisibleClipsPager,
+            bestPagerArea = bestPagerArea,
+            bestPagerWFrac = bestPagerWFrac,
+            bestPagerHFrac = bestPagerHFrac,
+            hasCommentThreadEditText = hasCommentThreadEditText
         )
+
+        val hasFullScreenClipsPager =
+            hasVisibleClipsPager[0] &&
+                bestPagerWFrac[0] >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
+                bestPagerHFrac[0] >= OverlayPlayerConfig.MIN_PLAYER_HEIGHT_FRAC
+        val selectedNonReelsTab = detectSelectedInstagramNonReelsTab(bottomTabCandidates)
 
         if (hasExcludedId[0]) {
             return ReelsLayoutSnapshot(
@@ -902,6 +955,12 @@ class ScrollAccessibilityService : AccessibilityService() {
                 hasRightActionColumn = false,
                 hasVisibleEditText = hasVisibleEditText[0],
                 hasExcludedScreenId = true,
+                hasVisibleClipsPager = hasVisibleClipsPager[0],
+                clipsPagerWidthFrac = bestPagerWFrac[0],
+                clipsPagerHeightFrac = bestPagerHFrac[0],
+                hasFullScreenClipsPager = hasFullScreenClipsPager,
+                hasCommentThreadEditText = hasCommentThreadEditText[0],
+                selectedNonReelsTab = selectedNonReelsTab,
                 isTransitioning = false,
                 identity = ReelIdentity("", ""),
                 debugReason = "excluded screen viewId visible"
@@ -915,6 +974,12 @@ class ScrollAccessibilityService : AccessibilityService() {
                 hasRightActionColumn = false,
                 hasVisibleEditText = true,
                 hasExcludedScreenId = false,
+                hasVisibleClipsPager = hasVisibleClipsPager[0],
+                clipsPagerWidthFrac = bestPagerWFrac[0],
+                clipsPagerHeightFrac = bestPagerHFrac[0],
+                hasFullScreenClipsPager = hasFullScreenClipsPager,
+                hasCommentThreadEditText = hasCommentThreadEditText[0],
+                selectedNonReelsTab = selectedNonReelsTab,
                 isTransitioning = false,
                 identity = ReelIdentity("", ""),
                 debugReason = "visible EditText (comments/search/DM/share sheet)"
@@ -972,10 +1037,16 @@ class ScrollAccessibilityService : AccessibilityService() {
             ReelIdentity("", "")
         }
 
+        val wPct = (bestPagerWFrac[0] * 100f).toInt()
+        val hPct = (bestPagerHFrac[0] * 100f).toInt()
         val reason = when {
             !hasBottomLeftCreator && !hasRightActionColumn -> "missing bottom-left creator & right column"
             !hasBottomLeftCreator -> "missing bottom-left username+avatar"
             !hasRightActionColumn -> "missing right-side vertical action column"
+            hasCommentThreadEditText[0] -> "comment input visible"
+            selectedNonReelsTab.isNotEmpty() -> "non-Reels tab '$selectedNonReelsTab' selected"
+            !hasVisibleClipsPager[0] -> "missing clips_viewer_view_pager"
+            !hasFullScreenClipsPager -> "clips_viewer_view_pager too small (${wPct}%x${hPct}%)"
             isTransitioning -> "transitioning (${distinctUsernames.size} usernames visible)"
             else -> "Reels layout matched"
         }
@@ -986,10 +1057,54 @@ class ScrollAccessibilityService : AccessibilityService() {
             hasRightActionColumn = hasRightActionColumn,
             hasVisibleEditText = hasVisibleEditText[0],
             hasExcludedScreenId = false,
+            hasVisibleClipsPager = hasVisibleClipsPager[0],
+            clipsPagerWidthFrac = bestPagerWFrac[0],
+            clipsPagerHeightFrac = bestPagerHFrac[0],
+            hasFullScreenClipsPager = hasFullScreenClipsPager,
+            hasCommentThreadEditText = hasCommentThreadEditText[0],
+            selectedNonReelsTab = selectedNonReelsTab,
             isTransitioning = isTransitioning,
             identity = identity,
             debugReason = reason
         )
+    }
+
+    private fun detectSelectedInstagramNonReelsTab(candidates: List<IgNavTabCandidate>): String {
+        if (candidates.size < InstagramReelsConfig.BOTTOM_BAR_MIN_TABS) return ""
+        for (tab in candidates) {
+            if (!tab.isSelected) continue
+            val lower = tab.label.trim().lowercase(Locale.US)
+            if (lower.isEmpty() || lower.contains("reels") || lower.contains("clips")) continue
+            val isKnownNonReelsTab = lower == "home" ||
+                lower == "search" ||
+                lower == "explore" ||
+                lower == "search and explore" ||
+                lower == "profile" ||
+                lower == "create" ||
+                lower == "new post" ||
+                lower == "camera" ||
+                lower == "shop" ||
+                lower.startsWith("home") ||
+                lower.startsWith("search") ||
+                lower.startsWith("profile")
+            if (!isKnownNonReelsTab) continue
+
+            val sameRowSlots = ArrayList<Float>()
+            for (other in candidates) {
+                if (abs(other.centerYFrac - tab.centerYFrac) <= InstagramReelsConfig.BOTTOM_BAR_Y_TOLERANCE) {
+                    if (sameRowSlots.none { existing -> abs(existing - other.leftFrac) < 0.08f }) {
+                        sameRowSlots.add(other.leftFrac)
+                    }
+                }
+            }
+            if (sameRowSlots.size >= InstagramReelsConfig.BOTTOM_BAR_MIN_TABS &&
+                sameRowSlots.any { it < 0.45f } &&
+                sameRowSlots.any { it > 0.55f }
+            ) {
+                return lower
+            }
+        }
+        return ""
     }
 
     private fun collectLayoutCandidates(
@@ -1000,11 +1115,17 @@ class ScrollAccessibilityService : AccessibilityService() {
         usernameCandidates: MutableList<NodeCandidate>,
         captionCandidates: MutableList<NodeCandidate>,
         rightColumnCandidates: MutableList<NodeCandidate>,
+        bottomTabCandidates: MutableList<IgNavTabCandidate>,
         exactLikeFound: BooleanArray,
         exactCommentFound: BooleanArray,
         exactShareFound: BooleanArray,
         hasVisibleEditText: BooleanArray,
-        hasExcludedId: BooleanArray
+        hasExcludedId: BooleanArray,
+        hasVisibleClipsPager: BooleanArray,
+        bestPagerArea: FloatArray,
+        bestPagerWFrac: FloatArray,
+        bestPagerHFrac: FloatArray,
+        hasCommentThreadEditText: BooleanArray
     ) {
         if (hasExcludedId[0]) return
 
@@ -1012,6 +1133,10 @@ class ScrollAccessibilityService : AccessibilityService() {
             val isVisible = try { node.isVisibleToUser } catch (_: Exception) { false }
             val cls = try { node.className?.toString() ?: "" } catch (_: Exception) { "" }
             val viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" }
+
+            if (viewId == InstagramReelsConfig.COMMENT_THREAD_EDITTEXT_ID) {
+                hasCommentThreadEditText[0] = true
+            }
 
             if (isVisible) {
                 if (viewId.isNotEmpty() && viewId in InstagramReelsConfig.EXCLUDED_SCREEN_VIEW_IDS) {
@@ -1029,6 +1154,17 @@ class ScrollAccessibilityService : AccessibilityService() {
                 val h = rect.height()
 
                 if (w > 0 && h > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH) {
+                    if (viewId == InstagramReelsConfig.REELS_PAGER_ID) {
+                        hasVisibleClipsPager[0] = true
+                        val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
+                        val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
+                        val area = clippedWFrac * clippedHFrac
+                        if (area > bestPagerArea[0]) {
+                            bestPagerArea[0] = area
+                            bestPagerWFrac[0] = clippedWFrac
+                            bestPagerHFrac[0] = clippedHFrac
+                        }
+                    }
                     val leftFrac = rect.left.toFloat() / screenW
                     val topFrac = rect.top.toFloat() / screenH
                     val rightFrac = rect.right.toFloat() / screenW
@@ -1037,9 +1173,27 @@ class ScrollAccessibilityService : AccessibilityService() {
                     val heightFrac = h.toFloat() / screenH
                     val centerXFrac = (leftFrac + rightFrac) * 0.5f
                     val centerYFrac = (topFrac + bottomFrac) * 0.5f
+                    val clickable = try { node.isClickable } catch (_: Exception) { false }
+                    val selected = try { node.isSelected } catch (_: Exception) { false }
                     val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
                     val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
                     val tol = InstagramReelsConfig.POSITION_TOLERANCE
+
+                    val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
+                        rect.right <= screenW && rect.bottom <= screenH
+                    if (completelyOnScreen && topFrac >= InstagramReelsConfig.BOTTOM_BAR_MIN_TOP_FRAC) {
+                        val navLabel = desc.ifEmpty { text }
+                        if ((clickable || selected) && navLabel.isNotEmpty()) {
+                            bottomTabCandidates.add(
+                                IgNavTabCandidate(
+                                    leftFrac = leftFrac,
+                                    centerYFrac = centerYFrac,
+                                    isSelected = selected,
+                                    label = navLabel
+                                )
+                            )
+                        }
+                    }
 
                     val candidate = NodeCandidate(
                         rect = rect,
@@ -1068,7 +1222,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                         val matchedProfile = if (InstagramReelsConfig.PROFILE_ICON_VIEW_ID.isNotEmpty()) {
                             viewId == InstagramReelsConfig.PROFILE_ICON_VIEW_ID
                         } else {
-                            text.isEmpty() && (node.isClickable ||
+                            text.isEmpty() && (clickable ||
                                     cls.contains("ImageView", ignoreCase = true) ||
                                     cls.contains("ImageButton", ignoreCase = true))
                         }
@@ -1144,7 +1298,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                             exactShareFound[0] = true
                         }
 
-                        val isActionControl = node.isClickable ||
+                        val isActionControl = clickable ||
                                 cls.contains("ImageView", ignoreCase = true) ||
                                 cls.contains("ImageButton", ignoreCase = true) ||
                                 cls.contains("Button", ignoreCase = true)
@@ -1169,11 +1323,17 @@ class ScrollAccessibilityService : AccessibilityService() {
                             usernameCandidates = usernameCandidates,
                             captionCandidates = captionCandidates,
                             rightColumnCandidates = rightColumnCandidates,
+                            bottomTabCandidates = bottomTabCandidates,
                             exactLikeFound = exactLikeFound,
                             exactCommentFound = exactCommentFound,
                             exactShareFound = exactShareFound,
                             hasVisibleEditText = hasVisibleEditText,
-                            hasExcludedId = hasExcludedId
+                            hasExcludedId = hasExcludedId,
+                            hasVisibleClipsPager = hasVisibleClipsPager,
+                            bestPagerArea = bestPagerArea,
+                            bestPagerWFrac = bestPagerWFrac,
+                            bestPagerHFrac = bestPagerHFrac,
+                            hasCommentThreadEditText = hasCommentThreadEditText
                         )
                     } finally {
                         safeRecycle(child)
@@ -1777,6 +1937,16 @@ class ScrollAccessibilityService : AccessibilityService() {
                 null
             } ?: return null
 
+            val refreshed = try {
+                root.refresh()
+            } catch (_: Exception) {
+                false
+            }
+            if (!refreshed) {
+                safeRecycle(root)
+                return null
+            }
+
             val pkg = try {
                 root.packageName?.toString() ?: ""
             } catch (_: Exception) {
@@ -1794,6 +1964,16 @@ class ScrollAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
             null
         } ?: return null
+
+        val refreshed = try {
+            fallbackRoot.refresh()
+        } catch (_: Exception) {
+            false
+        }
+        if (!refreshed) {
+            safeRecycle(fallbackRoot)
+            return null
+        }
 
         val pkg = try {
             fallbackRoot.packageName?.toString() ?: ""
@@ -1940,10 +2120,12 @@ class ScrollAccessibilityService : AccessibilityService() {
         action: String,
         reason: String,
         packageName: String,
-        ms: Long
+        ms: Long,
+        debugMetrics: String = ""
     ) {
         val pkgLabel = packageName.ifEmpty { "none" }
-        val msg = "$action | reason=$reason | pkg=$pkgLabel | ms=$ms"
+        val metricsSuffix = if (debugMetrics.isNotEmpty()) " | $debugMetrics" else ""
+        val msg = "$action | reason=$reason | pkg=$pkgLabel | ms=$ms$metricsSuffix"
         Log.d(TAG_OVERLAY_GUARD, msg)
         logReelCount("OverlayGuard: $msg")
     }
@@ -1951,15 +2133,24 @@ class ScrollAccessibilityService : AccessibilityService() {
     private fun hideAllOverlays(
         reason: String,
         elapsedMs: Long = 0L,
-        packageName: String = _currentApp.value
+        packageName: String = _currentApp.value,
+        debugMetrics: String = ""
     ) {
         val wasVisible = hasAnyVisibleOverlay()
+        overlayGuardNullTicks = 0
+        overlayGuardFirstNullMs = 0L
         resetInstaOverlayTracking()
         resetYtOverlayTracking()
         resetFbOverlayTracking()
         lastOverlayVisibilityChangeMs = System.currentTimeMillis()
         if (wasVisible) {
-            logOverlayGuard(action = "hide", reason = reason, packageName = packageName, ms = elapsedMs)
+            logOverlayGuard(
+                action = "hide",
+                reason = reason,
+                packageName = packageName,
+                ms = elapsedMs,
+                debugMetrics = debugMetrics
+            )
         }
     }
 
@@ -1967,7 +2158,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         platform: SocialPlatform,
         reason: String,
         packageName: String,
-        elapsedMs: Long = 0L
+        elapsedMs: Long = 0L,
+        debugMetrics: String = ""
     ) {
         val wasVisible = when (platform) {
             SocialPlatform.INSTAGRAM -> _overlayInstaReelsActive.value
@@ -1979,19 +2171,20 @@ class ScrollAccessibilityService : AccessibilityService() {
             SocialPlatform.YOUTUBE -> resetYtOverlayTracking()
             SocialPlatform.FACEBOOK -> resetFbOverlayTracking()
         }
+        if (!hasAnyVisibleOverlay()) {
+            overlayGuardNullTicks = 0
+            overlayGuardFirstNullMs = 0L
+        }
         lastOverlayVisibilityChangeMs = System.currentTimeMillis()
         if (wasVisible) {
-            logOverlayGuard(action = "hide", reason = reason, packageName = packageName, ms = elapsedMs)
+            logOverlayGuard(
+                action = "hide",
+                reason = reason,
+                packageName = packageName,
+                ms = elapsedMs,
+                debugMetrics = debugMetrics
+            )
         }
-    }
-
-    private fun clearOverlayVerifyState() {
-        overlayVerifyPlatform = null
-        overlayVerifyStartedAtMs = 0L
-        overlayVerifyReason = ""
-        overlayVerifyConfirmTicks = 0
-        overlayGuardNullTicks = 0
-        overlayGuardFirstNullMs = 0L
     }
 
     private fun resetInstaOverlayTracking() {
@@ -2032,8 +2225,11 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun showOverlayFromStableDetector(platform: SocialPlatform, packageName: String) {
-        if (overlayVerifyPlatform != null) return
+    private fun showOverlayFromStableDetector(
+        platform: SocialPlatform,
+        packageName: String,
+        debugMetrics: String = ""
+    ) {
         if (platformOf(packageName) != platform) return
         val wasAlreadyVisible = when (platform) {
             SocialPlatform.INSTAGRAM -> _overlayInstaReelsActive.value
@@ -2046,59 +2242,36 @@ class ScrollAccessibilityService : AccessibilityService() {
         overlayGuardNullTicks = 0
         overlayGuardFirstNullMs = 0L
         ensureOverlayGuardRunning()
-        logReelCount("overlay show (app=${platform.logName}, reason=reels_stable)")
+        logOverlayGuard(
+            action = "show",
+            reason = "reels_stable",
+            packageName = packageName,
+            ms = OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS,
+            debugMetrics = debugMetrics
+        )
     }
 
     private fun onBackKeyDetected() {
         val targetPlatform = currentVisibleOverlayPlatform()
             ?: currentPendingShowPlatform()
-            ?: overlayVerifyPlatform
             ?: return
         val pkg = _currentApp.value.ifEmpty { targetPlatform.logName }
-        triggerPossibleExit(reason = "back", platform = targetPlatform, packageName = pkg)
-    }
-
-    /**
-     * Possible exit signal (Back key, window change, or single-check Reels UI miss).
-     * Immediately hides the overlay WITHOUT wiping counting state and enters 100ms verify mode (up to 2000ms).
-     */
-    private fun triggerPossibleExit(
-        reason: String,
-        platform: SocialPlatform,
-        packageName: String
-    ) {
-        val now = System.currentTimeMillis()
-        val wasVisible = hasAnyVisibleOverlay()
-        resetInstaOverlayTracking()
-        resetYtOverlayTracking()
-        resetFbOverlayTracking()
-        lastOverlayVisibilityChangeMs = now
-
-        if (wasVisible) {
-            logOverlayGuard(action = "hide", reason = reason, packageName = packageName, ms = 0L)
-        }
-
-        overlayVerifyPlatform = platform
-        overlayVerifyStartedAtMs = now
-        overlayVerifyReason = reason
-        overlayVerifyConfirmTicks = 0
-        overlayGuardNullTicks = 0
-        overlayGuardFirstNullMs = 0L
-        ensureOverlayGuardRunning()
+        hideOverlayForPlatform(
+            platform = targetPlatform,
+            reason = "back",
+            packageName = pkg
+        )
     }
 
     private fun updateInstaOverlayOnSnapshot(
         isMatched: Boolean,
         isScrollEvent: Boolean,
+        hasLargePlayerContainer: Boolean,
         packageName: String,
+        debugMetrics: String,
+        missReason: String,
         now: Long
     ) {
-        if (overlayVerifyPlatform == SocialPlatform.INSTAGRAM) {
-            if (!isMatched) {
-                overlayVerifyConfirmTicks = 0
-            }
-            return
-        }
         if (isMatched) {
             if (_overlayInstaReelsActive.value) {
                 instaOverlayPresentSinceMs = null
@@ -2112,24 +2285,27 @@ class ScrollAccessibilityService : AccessibilityService() {
             if (presentSince == null) {
                 instaOverlayPresentSinceMs = now
                 scheduleInstaOverlayShowCheck()
-            } else if (now - presentSince >= OVERLAY_SHOW_STABLE_MS) {
+            } else if (now - presentSince >= OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
                 instaOverlayPendingShowJob?.cancel()
                 instaOverlayPendingShowJob = null
                 instaOverlayPresentSinceMs = null
                 val topPkg = getTopApplicationPackageName()
                 if (platformOf(topPkg) == SocialPlatform.INSTAGRAM) {
-                    showOverlayFromStableDetector(SocialPlatform.INSTAGRAM, topPkg)
+                    showOverlayFromStableDetector(SocialPlatform.INSTAGRAM, topPkg, debugMetrics)
                 }
             }
         } else {
             instaOverlayPresentSinceMs = null
             instaOverlayPendingShowJob?.cancel()
             instaOverlayPendingShowJob = null
-            if (_overlayInstaReelsActive.value && !isScrollEvent) {
-                triggerPossibleExit(
-                    reason = "reels UI gone",
+            if (_overlayInstaReelsActive.value) {
+                // Ignore a single mid-swipe frame ONLY while scrolling inside an active full-screen pager
+                if (isScrollEvent && hasLargePlayerContainer) return
+                hideOverlayForPlatform(
                     platform = SocialPlatform.INSTAGRAM,
-                    packageName = packageName
+                    reason = missReason,
+                    packageName = packageName,
+                    debugMetrics = debugMetrics
                 )
             }
         }
@@ -2138,10 +2314,10 @@ class ScrollAccessibilityService : AccessibilityService() {
     private fun scheduleInstaOverlayShowCheck() {
         instaOverlayPendingShowJob?.cancel()
         instaOverlayPendingShowJob = serviceScope.launch {
-            delay(OVERLAY_SHOW_STABLE_MS)
+            delay(OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS)
             val presentSince = instaOverlayPresentSinceMs ?: return@launch
-            if (_overlayInstaReelsActive.value || overlayVerifyPlatform != null) return@launch
-            if (System.currentTimeMillis() - presentSince < OVERLAY_SHOW_STABLE_MS) return@launch
+            if (_overlayInstaReelsActive.value) return@launch
+            if (System.currentTimeMillis() - presentSince < OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) return@launch
 
             val topWindow = getTopApplicationWindow() ?: run {
                 instaOverlayPresentSinceMs = null
@@ -2153,9 +2329,14 @@ class ScrollAccessibilityService : AccessibilityService() {
                     return@launch
                 }
                 val (w, h) = getScreenDimensions()
-                if (inspectInstagramReelsLayout(topWindow.root, w, h).isReelsLayout) {
+                val snapshot = inspectInstagramReelsLayout(topWindow.root, w, h)
+                if (snapshot.isOverlayReelsVisible) {
                     instaOverlayPresentSinceMs = null
-                    showOverlayFromStableDetector(SocialPlatform.INSTAGRAM, topWindow.packageName)
+                    showOverlayFromStableDetector(
+                        platform = SocialPlatform.INSTAGRAM,
+                        packageName = topWindow.packageName,
+                        debugMetrics = snapshot.overlayDebugMetrics()
+                    )
                 } else {
                     instaOverlayPresentSinceMs = null
                 }
@@ -2168,15 +2349,12 @@ class ScrollAccessibilityService : AccessibilityService() {
     private fun updateYtOverlayOnSnapshot(
         isMatched: Boolean,
         isScrollEvent: Boolean,
+        hasLargePlayerContainer: Boolean,
         packageName: String,
+        debugMetrics: String,
+        missReason: String,
         now: Long
     ) {
-        if (overlayVerifyPlatform == SocialPlatform.YOUTUBE) {
-            if (!isMatched) {
-                overlayVerifyConfirmTicks = 0
-            }
-            return
-        }
         if (isMatched) {
             if (_overlayYtShortsActive.value) {
                 ytOverlayPresentSinceMs = null
@@ -2190,24 +2368,27 @@ class ScrollAccessibilityService : AccessibilityService() {
             if (presentSince == null) {
                 ytOverlayPresentSinceMs = now
                 scheduleYtOverlayShowCheck()
-            } else if (now - presentSince >= OVERLAY_SHOW_STABLE_MS) {
+            } else if (now - presentSince >= OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
                 ytOverlayPendingShowJob?.cancel()
                 ytOverlayPendingShowJob = null
                 ytOverlayPresentSinceMs = null
                 val topPkg = getTopApplicationPackageName()
                 if (platformOf(topPkg) == SocialPlatform.YOUTUBE) {
-                    showOverlayFromStableDetector(SocialPlatform.YOUTUBE, topPkg)
+                    showOverlayFromStableDetector(SocialPlatform.YOUTUBE, topPkg, debugMetrics)
                 }
             }
         } else {
             ytOverlayPresentSinceMs = null
             ytOverlayPendingShowJob?.cancel()
             ytOverlayPendingShowJob = null
-            if (_overlayYtShortsActive.value && !isScrollEvent) {
-                triggerPossibleExit(
-                    reason = "reels UI gone",
+            if (_overlayYtShortsActive.value) {
+                // Ignore a single mid-swipe frame ONLY while scrolling inside a full-screen Shorts player
+                if (isScrollEvent && hasLargePlayerContainer) return
+                hideOverlayForPlatform(
                     platform = SocialPlatform.YOUTUBE,
-                    packageName = packageName
+                    reason = missReason,
+                    packageName = packageName,
+                    debugMetrics = debugMetrics
                 )
             }
         }
@@ -2216,10 +2397,10 @@ class ScrollAccessibilityService : AccessibilityService() {
     private fun scheduleYtOverlayShowCheck() {
         ytOverlayPendingShowJob?.cancel()
         ytOverlayPendingShowJob = serviceScope.launch {
-            delay(OVERLAY_SHOW_STABLE_MS)
+            delay(OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS)
             val presentSince = ytOverlayPresentSinceMs ?: return@launch
-            if (_overlayYtShortsActive.value || overlayVerifyPlatform != null) return@launch
-            if (System.currentTimeMillis() - presentSince < OVERLAY_SHOW_STABLE_MS) return@launch
+            if (_overlayYtShortsActive.value) return@launch
+            if (System.currentTimeMillis() - presentSince < OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) return@launch
 
             val topWindow = getTopApplicationWindow() ?: run {
                 ytOverlayPresentSinceMs = null
@@ -2231,9 +2412,14 @@ class ScrollAccessibilityService : AccessibilityService() {
                     return@launch
                 }
                 val (w, h) = getScreenDimensions()
-                if (inspectYouTubeShortsLayout(topWindow.root, w, h).isShortsLayout) {
+                val snapshot = inspectYouTubeShortsLayout(topWindow.root, w, h)
+                if (snapshot.isShortsLayout) {
                     ytOverlayPresentSinceMs = null
-                    showOverlayFromStableDetector(SocialPlatform.YOUTUBE, topWindow.packageName)
+                    showOverlayFromStableDetector(
+                        platform = SocialPlatform.YOUTUBE,
+                        packageName = topWindow.packageName,
+                        debugMetrics = snapshot.overlayDebugMetrics()
+                    )
                 } else {
                     ytOverlayPresentSinceMs = null
                 }
@@ -2245,7 +2431,6 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun onLeftSupportedApps(pkg: String, reason: String = "other app", elapsedMs: Long = 0L) {
         val logPkg = pkg.ifEmpty { _currentApp.value }
-        clearOverlayVerifyState()
         updateCurrentApp(pkg)
         hideAllOverlays(reason = reason, elapsedMs = elapsedMs, packageName = logPkg)
         resetReelsRuntimeState(preserveLastCountedIdentity = true)
@@ -2255,90 +2440,35 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Unified 100ms Overlay Guard + Verify-Mode Watchdog.
-     * - Starts whenever an overlay becomes visible or a possible exit enters verify mode.
-     * - Stops automatically when nothing is visible and no verification is pending.
-     * - Always reads the real foreground application via `getTopApplicationWindow()`.
+     * Unified 100ms Overlay Guard while an overlay is visible.
+     * Hides immediately on the FIRST strict-check miss, wrong foreground app, or 2 consecutive null windows.
      */
     private fun ensureOverlayGuardRunning() {
         if (overlayGuardJob?.isActive == true) return
-        if (!hasAnyVisibleOverlay() && overlayVerifyPlatform == null) return
+        if (!hasAnyVisibleOverlay()) return
 
-        overlayGuardJob = serviceScope.launch {
-            while (isActive) {
-                if (!hasAnyVisibleOverlay() && overlayVerifyPlatform == null) break
-                delay(LEAVE_WATCHDOG_INTERVAL_MS)
-                if (!hasAnyVisibleOverlay() && overlayVerifyPlatform == null) break
+        lateinit var launchedJob: Job
+        launchedJob = serviceScope.launch {
+            try {
+                while (isActive) {
+                    if (!hasAnyVisibleOverlay()) break
+                    delay(OverlayPlayerConfig.OVERLAY_GUARD_INTERVAL_MS)
+                    if (!hasAnyVisibleOverlay()) break
 
-                val verifyPlatform = overlayVerifyPlatform
-                if (verifyPlatform != null) {
-                    val shouldContinue = runVerifyModeTick(verifyPlatform)
+                    val visiblePlatform = currentVisibleOverlayPlatform() ?: break
+                    val shouldContinue = runVisibleGuardTick(visiblePlatform)
                     if (!shouldContinue) break
-                    continue
                 }
-
-                val visiblePlatform = currentVisibleOverlayPlatform() ?: break
-                val shouldContinue = runVisibleGuardTick(visiblePlatform)
-                if (!shouldContinue) break
-            }
-        }
-    }
-
-    private suspend fun runVerifyModeTick(verifyPlatform: SocialPlatform): Boolean {
-        val now = System.currentTimeMillis()
-        val elapsedMs = (now - overlayVerifyStartedAtMs).coerceAtLeast(0L)
-        if (elapsedMs >= OVERLAY_VERIFY_TIMEOUT_MS) {
-            clearOverlayVerifyState()
-            hideAllOverlays(reason = "reels UI gone", elapsedMs = elapsedMs, packageName = _currentApp.value)
-            return false
-        }
-
-        val topWindow = getTopApplicationWindow()
-        if (topWindow == null) {
-            overlayVerifyConfirmTicks = 0
-            return true
-        }
-
-        try {
-            val topPkg = topWindow.packageName
-            if (isTransientAppDialogPackage(topPkg)) {
-                overlayVerifyConfirmTicks = 0
-                return true
-            }
-
-            if (platformOf(topPkg) != verifyPlatform) {
-                clearOverlayVerifyState()
-                if (!isSupportedSocialPackage(topPkg)) {
-                    onLeftSupportedApps(topPkg, reason = "other app", elapsedMs = elapsedMs)
-                } else {
-                    hideAllOverlays(reason = "other app", elapsedMs = elapsedMs, packageName = topPkg)
+            } finally {
+                if (overlayGuardJob === launchedJob) {
+                    overlayGuardJob = null
                 }
-                return false
-            }
-
-            val matched = evaluatePlatformReelsMatch(verifyPlatform, topWindow)
-            if (matched) {
-                overlayVerifyConfirmTicks++
-                if (overlayVerifyConfirmTicks >= OVERLAY_VERIFY_CONFIRM_TICKS) {
-                    val reShowElapsed = (System.currentTimeMillis() - overlayVerifyStartedAtMs).coerceAtLeast(0L)
-                    clearOverlayVerifyState()
-                    updateCurrentApp(topPkg)
-                    setOverlayActiveForPlatform(verifyPlatform, true)
-                    logOverlayGuard(
-                        action = "show",
-                        reason = "verified reels UI",
-                        packageName = topPkg,
-                        ms = reShowElapsed
-                    )
-                    return true
+                if (!isServiceDestroyed && hasAnyVisibleOverlay()) {
+                    ensureOverlayGuardRunning()
                 }
-            } else {
-                overlayVerifyConfirmTicks = 0
             }
-            return true
-        } finally {
-            safeRecycle(topWindow.root)
         }
+        overlayGuardJob = launchedJob
     }
 
     private suspend fun runVisibleGuardTick(visiblePlatform: SocialPlatform): Boolean {
@@ -2349,7 +2479,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 overlayGuardFirstNullMs = now
             }
             overlayGuardNullTicks++
-            if (overlayGuardNullTicks >= OVERLAY_NO_WINDOW_HIDE_TICKS) {
+            if (overlayGuardNullTicks >= OverlayPlayerConfig.OVERLAY_NO_WINDOW_HIDE_TICKS) {
                 val elapsed = (now - overlayGuardFirstNullMs).coerceAtLeast(0L)
                 overlayGuardNullTicks = 0
                 overlayGuardFirstNullMs = 0L
@@ -2369,21 +2499,27 @@ class ScrollAccessibilityService : AccessibilityService() {
             }
 
             if (platformOf(topPkg) != visiblePlatform) {
-                triggerPossibleExit(
-                    reason = "other app",
-                    platform = visiblePlatform,
-                    packageName = topPkg
-                )
-                return true
+                if (!isSupportedSocialPackage(topPkg)) {
+                    onLeftSupportedApps(topPkg, reason = "other app", elapsedMs = 0L)
+                } else {
+                    hideOverlayForPlatform(
+                        platform = visiblePlatform,
+                        reason = "other app",
+                        packageName = topPkg
+                    )
+                }
+                return false
             }
 
-            val matched = evaluatePlatformReelsMatch(visiblePlatform, topWindow)
-            if (!matched) {
-                triggerPossibleExit(
-                    reason = "reels UI gone",
+            val result = evaluatePlatformReelsMatch(visiblePlatform, topWindow)
+            if (!result.matched) {
+                hideOverlayForPlatform(
                     platform = visiblePlatform,
-                    packageName = topPkg
+                    reason = "guard miss (${result.detailReason})",
+                    packageName = topPkg,
+                    debugMetrics = result.metrics
                 )
+                return false
             }
             return true
         } finally {
@@ -2391,17 +2527,33 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
+    private data class OverlayEvalResult(
+        val matched: Boolean,
+        val metrics: String,
+        val detailReason: String
+    )
+
     private suspend fun evaluatePlatformReelsMatch(
         platform: SocialPlatform,
         topWindow: TopAppWindow
-    ): Boolean {
+    ): OverlayEvalResult {
         val (w, h) = getScreenDimensions()
         return when (platform) {
             SocialPlatform.INSTAGRAM -> {
-                inspectInstagramReelsLayout(topWindow.root, w, h).isReelsLayout
+                val snapshot = inspectInstagramReelsLayout(topWindow.root, w, h)
+                OverlayEvalResult(
+                    matched = snapshot.isOverlayReelsVisible,
+                    metrics = snapshot.overlayDebugMetrics(),
+                    detailReason = snapshot.debugReason
+                )
             }
             SocialPlatform.YOUTUBE -> {
-                inspectYouTubeShortsLayout(topWindow.root, w, h).isShortsLayout
+                val snapshot = inspectYouTubeShortsLayout(topWindow.root, w, h)
+                OverlayEvalResult(
+                    matched = snapshot.isShortsLayout,
+                    metrics = snapshot.overlayDebugMetrics(),
+                    detailReason = snapshot.debugReason
+                )
             }
             SocialPlatform.FACEBOOK -> {
                 withContext(Dispatchers.Default) {
@@ -2411,9 +2563,15 @@ class ScrollAccessibilityService : AccessibilityService() {
                         screenH = h,
                         packageName = topWindow.packageName
                     )
-                    !snapshot.isSheetFrozen &&
+                    val matched = !snapshot.isSheetFrozen &&
                         snapshot.isReelsLayout &&
-                        snapshot.excludedScreenReason.isEmpty()
+                        snapshot.excludedScreenReason.isEmpty() &&
+                        snapshot.selectedNonReelsTab.isEmpty()
+                    OverlayEvalResult(
+                        matched = matched,
+                        metrics = snapshot.overlayDebugMetrics(),
+                        detailReason = snapshot.debugReason
+                    )
                 }
             }
         }
@@ -2425,9 +2583,10 @@ class ScrollAccessibilityService : AccessibilityService() {
             val eventType = event.eventType
             val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
             val isWindowStateChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            val isWindowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
 
             // Throttle rapid content-changed bursts to 100ms; never drop scroll hints or window transitions
-            if (!isScrollEvent && !isWindowStateChanged &&
+            if (!isScrollEvent && !isWindowStateChanged && !(isWindowsChanged && hasAnyVisibleOverlay()) &&
                 now - lastYtTreeScanTimeMs < YouTubeShortsConfig.TREE_SCAN_MIN_INTERVAL_MS
             ) {
                 return
@@ -2444,18 +2603,29 @@ class ScrollAccessibilityService : AccessibilityService() {
 
             maybeTriggerYouTubeTreeDump(root, snapshot)
 
-            // Separate overlay visibility tracker (300ms stable show; immediate hide + verify on miss)
-            if (isWindowStateChanged && !snapshot.isShortsLayout && _overlayYtShortsActive.value) {
-                triggerPossibleExit(
-                    reason = "window changed",
+            // Separate overlay visibility tracker (300ms stable show; immediate hide on miss)
+            val metrics = snapshot.overlayDebugMetrics()
+            val hasLargePlayerContainer = snapshot.hasFullScreenPlayer &&
+                !snapshot.hasYoutubeLogo &&
+                snapshot.selectedNonShortsTab.isEmpty() &&
+                !snapshot.hasBlockingSheet &&
+                !snapshot.hasVisibleEditText
+
+            if (isWindowStateChanged && !snapshot.isShortsLayout) {
+                hideOverlayForPlatform(
                     platform = SocialPlatform.YOUTUBE,
-                    packageName = topWindow.packageName
+                    reason = "window changed (${snapshot.debugReason})",
+                    packageName = topWindow.packageName,
+                    debugMetrics = metrics
                 )
             } else {
                 updateYtOverlayOnSnapshot(
                     isMatched = snapshot.isShortsLayout,
                     isScrollEvent = isScrollEvent,
+                    hasLargePlayerContainer = hasLargePlayerContainer,
                     packageName = topWindow.packageName,
+                    debugMetrics = metrics,
+                    missReason = snapshot.debugReason,
                     now = now
                 )
             }
@@ -3198,7 +3368,9 @@ class ScrollAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         val eventType = event.eventType
         val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
-        val isHighPriority = isScrollEvent || eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isHighPriority = isScrollEvent ||
+            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            (eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED && hasAnyVisibleOverlay())
 
         // Requirement 6: 100ms throttle on non-scroll/non-window-state content bursts
         if (!isHighPriority && now - lastFbTreeScanTimeMs < FacebookReelsConfig.TREE_SCAN_MIN_INTERVAL_MS) {
@@ -3278,16 +3450,17 @@ class ScrollAccessibilityService : AccessibilityService() {
 
         val topWindow = getTopApplicationWindow()
         if (topWindow == null) {
-            if (!isScrollEvent) {
-                updateFbOverlayOnSnapshotOnWorker(
-                    isMatched = false,
-                    isScrollEvent = false,
-                    packageName = packageName,
-                    now = now
-                )
-                if (fbReelsState == ReelsState.ACTIVE && !fbIsFrozen) {
-                    scheduleFbInactiveIfMissingOnWorker(now, "null topApplicationWindow")
-                }
+            updateFbOverlayOnSnapshotOnWorker(
+                isMatched = false,
+                isScrollEvent = isScrollEvent,
+                hasLargePlayerContainer = false,
+                packageName = packageName,
+                debugMetrics = "",
+                missReason = "null topApplicationWindow",
+                now = now
+            )
+            if (!isScrollEvent && fbReelsState == ReelsState.ACTIVE && !fbIsFrozen) {
+                scheduleFbInactiveIfMissingOnWorker(now, "null topApplicationWindow")
             }
             return
         }
@@ -3310,26 +3483,36 @@ class ScrollAccessibilityService : AccessibilityService() {
             // Optional continuous TreeDump when toggle is ON
             maybeTriggerFacebookTreeDump(liveRoot, snapshot)
 
-            // Separate overlay visibility tracker (300ms stable show; immediate hide + verify on miss)
+            // Separate overlay visibility tracker (300ms stable show; immediate hide on miss)
             val isFbOverlayMatched = !snapshot.isSheetFrozen &&
                     snapshot.isReelsLayout &&
-                    snapshot.excludedScreenReason.isEmpty()
-            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                !isFbOverlayMatched &&
-                _overlayFbReelsActive.value
-            ) {
+                    snapshot.excludedScreenReason.isEmpty() &&
+                    snapshot.selectedNonReelsTab.isEmpty()
+            val hasLargePlayerContainer = !snapshot.isSheetFrozen &&
+                    snapshot.excludedScreenReason.isEmpty() &&
+                    snapshot.selectedNonReelsTab.isEmpty() &&
+                    snapshot.hasFullScreenContainer
+            val metrics = snapshot.overlayDebugMetrics()
+
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !isFbOverlayMatched) {
+                fbOverlayPresentSinceMs = null
+                fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
                 serviceScope.launch {
-                    triggerPossibleExit(
-                        reason = "window changed",
+                    hideOverlayForPlatform(
                         platform = SocialPlatform.FACEBOOK,
-                        packageName = effectivePkg
+                        reason = "window changed (${snapshot.debugReason})",
+                        packageName = effectivePkg,
+                        debugMetrics = metrics
                     )
                 }
             } else {
                 updateFbOverlayOnSnapshotOnWorker(
                     isMatched = isFbOverlayMatched,
                     isScrollEvent = isScrollEvent,
+                    hasLargePlayerContainer = hasLargePlayerContainer,
                     packageName = effectivePkg,
+                    debugMetrics = metrics,
+                    missReason = snapshot.debugReason,
                     now = now
                 )
             }
@@ -3418,15 +3601,12 @@ class ScrollAccessibilityService : AccessibilityService() {
     private fun updateFbOverlayOnSnapshotOnWorker(
         isMatched: Boolean,
         isScrollEvent: Boolean,
+        hasLargePlayerContainer: Boolean,
         packageName: String,
+        debugMetrics: String,
+        missReason: String,
         now: Long
     ) {
-        if (overlayVerifyPlatform == SocialPlatform.FACEBOOK) {
-            if (!isMatched) {
-                overlayVerifyConfirmTicks = 0
-            }
-            return
-        }
         if (isMatched) {
             if (_overlayFbReelsActive.value) {
                 fbOverlayPresentSinceMs = null
@@ -3440,26 +3620,29 @@ class ScrollAccessibilityService : AccessibilityService() {
             if (presentSince == null) {
                 fbOverlayPresentSinceMs = now
                 fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
-                fbWorkerHandler?.postDelayed(fbOverlayShowRunnable, OVERLAY_SHOW_STABLE_MS)
-            } else if (now - presentSince >= OVERLAY_SHOW_STABLE_MS) {
+                fbWorkerHandler?.postDelayed(fbOverlayShowRunnable, OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS)
+            } else if (now - presentSince >= OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
                 fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
                 fbOverlayPresentSinceMs = null
                 val topPkg = getTopApplicationPackageName()
                 if (platformOf(topPkg) == SocialPlatform.FACEBOOK) {
                     serviceScope.launch {
-                        showOverlayFromStableDetector(SocialPlatform.FACEBOOK, topPkg)
+                        showOverlayFromStableDetector(SocialPlatform.FACEBOOK, topPkg, debugMetrics)
                     }
                 }
             }
         } else {
             fbOverlayPresentSinceMs = null
             fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
-            if (_overlayFbReelsActive.value && !isScrollEvent) {
+            if (_overlayFbReelsActive.value) {
+                // Ignore a single mid-swipe frame ONLY while scrolling inside a full-screen Reels container
+                if (isScrollEvent && hasLargePlayerContainer) return
                 serviceScope.launch {
-                    triggerPossibleExit(
-                        reason = "reels UI gone",
+                    hideOverlayForPlatform(
                         platform = SocialPlatform.FACEBOOK,
-                        packageName = packageName
+                        reason = missReason,
+                        packageName = packageName,
+                        debugMetrics = debugMetrics
                     )
                 }
             }
@@ -3467,11 +3650,11 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     private fun verifyFbOverlayShowOnWorker() {
-        if (!fbInForeground || isServiceDestroyed || _overlayFbReelsActive.value || overlayVerifyPlatform != null) return
+        if (!fbInForeground || isServiceDestroyed || _overlayFbReelsActive.value) return
         val presentSince = fbOverlayPresentSinceMs ?: return
         val now = System.currentTimeMillis()
-        if (now - presentSince < OVERLAY_SHOW_STABLE_MS) {
-            val remaining = OVERLAY_SHOW_STABLE_MS - (now - presentSince)
+        if (now - presentSince < OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
+            val remaining = OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS - (now - presentSince)
             fbWorkerHandler?.postDelayed(fbOverlayShowRunnable, remaining.coerceAtLeast(25L))
             return
         }
@@ -3488,10 +3671,15 @@ class ScrollAccessibilityService : AccessibilityService() {
             }
             val (screenW, screenH) = getScreenDimensions()
             val snapshot = FacebookReelsDetector.evaluate(liveRoot, screenW, screenH, rootPkg)
-            if (!snapshot.isSheetFrozen && snapshot.isReelsLayout && snapshot.excludedScreenReason.isEmpty()) {
+            if (!snapshot.isSheetFrozen &&
+                snapshot.isReelsLayout &&
+                snapshot.excludedScreenReason.isEmpty() &&
+                snapshot.selectedNonReelsTab.isEmpty()
+            ) {
                 fbOverlayPresentSinceMs = null
+                val metrics = snapshot.overlayDebugMetrics()
                 serviceScope.launch {
-                    showOverlayFromStableDetector(SocialPlatform.FACEBOOK, rootPkg)
+                    showOverlayFromStableDetector(SocialPlatform.FACEBOOK, rootPkg, metrics)
                 }
             } else {
                 fbOverlayPresentSinceMs = null
@@ -4238,7 +4426,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
         overlayGuardJob?.cancel()
         overlayGuardJob = null
-        clearOverlayVerifyState()
+        overlayGuardNullTicks = 0
+        overlayGuardFirstNullMs = 0L
         resetInstaOverlayTracking()
         resetYtOverlayTracking()
         countdownDumpJob?.cancel()
@@ -4266,12 +4455,6 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        /** How often the overlay guard re-checks the screen (ms). */
-        private const val LEAVE_WATCHDOG_INTERVAL_MS = 100L
-        private const val OVERLAY_SHOW_STABLE_MS = 300L
-        private const val OVERLAY_VERIFY_TIMEOUT_MS = 2000L
-        private const val OVERLAY_VERIFY_CONFIRM_TICKS = 2
-        private const val OVERLAY_NO_WINDOW_HIDE_TICKS = 3
         private const val TAG_OVERLAY_GUARD = "OverlayGuard"
         private const val TAG_TREE_DUMP = "TreeDump"
         private const val TAG_REEL_COUNT = "ReelCount"

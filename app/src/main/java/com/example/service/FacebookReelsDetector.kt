@@ -187,12 +187,22 @@ data class FbReelsLayoutSnapshot(
     val adMatchedLabel: String,
     val hasConfiguredReelId: Boolean,
     val hasFullScreenContainer: Boolean,
+    val containerWidthFrac: Float = 0f,
+    val containerHeightFrac: Float = 0f,
+    val selectedNonReelsTab: String = "",
     val hasBottomLeftArea: Boolean,
     val rightColumn: FbRightColumnAnalysis,
     val identity: FbReelIdentity,
     val nodesVisited: Int,
     val debugReason: String
-)
+) {
+    fun overlayDebugMetrics(): String {
+        val wPct = (containerWidthFrac * 100f).toInt()
+        val hPct = (containerHeightFrac * 100f).toInt()
+        val tab = selectedNonReelsTab.ifEmpty { "none" }
+        return "container=${wPct}%x${hPct}% | rightCol=${rightColumn.matched} | logo=false | selectedTab=$tab"
+    }
+}
 
 object FacebookReelsDetector {
 
@@ -221,6 +231,13 @@ object FacebookReelsDetector {
         val contentDesc: String
     )
 
+    private data class NavTabCandidate(
+        val leftFrac: Float,
+        val centerYFrac: Float,
+        val isSelected: Boolean,
+        val label: String
+    )
+
     private class TraversalState(
         val config: FacebookPackageConfig,
         val screenW: Int,
@@ -229,6 +246,9 @@ object FacebookReelsDetector {
         var nodesVisited = 0
         var hasConfiguredReelId = false
         var hasFullScreenContainer = false
+        var bestContainerWFrac = 0f
+        var bestContainerHFrac = 0f
+        var bestContainerArea = 0f
         var isSheetFrozen = false
         var freezeReason = ""
         var excludedScreenReason = ""
@@ -236,6 +256,7 @@ object FacebookReelsDetector {
         var adMatchedLabel = ""
         val rawRightCandidates = ArrayList<FbRightColNode>()
         val horizontalRowTrackers = ArrayList<Pair<Float, Float>>() // (leftFrac, centerYFrac) for bottom/top bar detection
+        val navTabCandidates = ArrayList<NavTabCandidate>()
         val settledBottomLeftNodes = ArrayList<SettledBottomLeftNode>()
     }
 
@@ -271,6 +292,7 @@ object FacebookReelsDetector {
 
         val rightColumn = analyzeRightColumn(state.rawRightCandidates, state.horizontalRowTrackers, config)
         val hasBottomLeftArea = state.settledBottomLeftNodes.isNotEmpty()
+        val selectedNonReelsTab = detectSelectedNonReelsNavTab(state.navTabCandidates)
         val isExcludedScreen = state.excludedScreenReason.isNotEmpty()
 
         // Portrait full-screen vertical video page + right vertical column (3+ stacked buttons) + bottom-left area
@@ -283,25 +305,29 @@ object FacebookReelsDetector {
 
         val isReelsLayout = !state.isSheetFrozen &&
             !isExcludedScreen &&
+            selectedNonReelsTab.isEmpty() &&
             (state.hasConfiguredReelId || geometryMatched)
 
-        val identity = if (!state.isSheetFrozen && !isExcludedScreen && !state.isAd && hasBottomLeftArea) {
+        val identity = if (!state.isSheetFrozen && !isExcludedScreen && selectedNonReelsTab.isEmpty() && !state.isAd && hasBottomLeftArea) {
             extractSettledIdentity(state.settledBottomLeftNodes, config)
         } else {
             FbReelIdentity("", "")
         }
 
+        val wPct = (state.bestContainerWFrac * 100f).toInt()
+        val hPct = (state.bestContainerHFrac * 100f).toInt()
         val debugReason = when {
             state.isSheetFrozen -> "frozen: ${state.freezeReason}"
             isExcludedScreen -> "excluded screen: ${state.excludedScreenReason}"
+            selectedNonReelsTab.isNotEmpty() -> "non-Reels tab '$selectedNonReelsTab' selected"
             !isPortrait -> "landscape orientation (not vertical Reels)"
             state.hasConfiguredReelId && rightColumn.matched ->
-                "Reels matched (config ID + right column: ${rightColumn.detectedOrderLabel}, coreRoles=${rightColumn.coreActionRoleCount}/3)"
+                "Reels matched (config ID ${wPct}%x${hPct}% + right column: ${rightColumn.detectedOrderLabel})"
             state.hasConfiguredReelId ->
-                "Reels matched (config ID; rightCol=${rightColumn.reason})"
+                "Reels matched (config ID ${wPct}%x${hPct}%; rightCol=${rightColumn.reason})"
             geometryMatched ->
-                "Reels matched (geometry: ${rightColumn.detectedOrderLabel}, coreRoles=${rightColumn.coreActionRoleCount}/3, kwConfirm=${rightColumn.keywordConfirmCount})"
-            !state.hasFullScreenContainer -> "no full-screen vertical video container"
+                "Reels matched (${wPct}%x${hPct}% + ${rightColumn.detectedOrderLabel}, coreRoles=${rightColumn.coreActionRoleCount}/3)"
+            !state.hasFullScreenContainer -> "container too small (${wPct}%x${hPct}%)"
             !rightColumn.matched -> rightColumn.reason
             !hasBottomLeftArea -> "missing bottom-left author/caption area"
             else -> "not Reels layout"
@@ -318,6 +344,9 @@ object FacebookReelsDetector {
             adMatchedLabel = state.adMatchedLabel,
             hasConfiguredReelId = state.hasConfiguredReelId,
             hasFullScreenContainer = state.hasFullScreenContainer,
+            containerWidthFrac = state.bestContainerWFrac,
+            containerHeightFrac = state.bestContainerHFrac,
+            selectedNonReelsTab = selectedNonReelsTab,
             hasBottomLeftArea = hasBottomLeftArea,
             rightColumn = rightColumn,
             identity = identity,
@@ -346,11 +375,11 @@ object FacebookReelsDetector {
                 "profile=${snapshot.profileName} | " +
                 "isSheetFrozen=${snapshot.isSheetFrozen} | " +
                 "excluded=${snapshot.excludedScreenReason.ifEmpty { "none" }} | " +
+                "${snapshot.overlayDebugMetrics()} | " +
                 "isAd=${snapshot.isAd}(${snapshot.adMatchedLabel.ifEmpty { "none" }}) | " +
                 "hasConfigReelId=${snapshot.hasConfiguredReelId} | " +
                 "hasFullScreen=${snapshot.hasFullScreenContainer} | " +
                 "hasBottomLeft=${snapshot.hasBottomLeftArea} | " +
-                "rightColMatched=${col.matched} | " +
                 "coreRoles=${col.coreActionRoleCount}/3 | " +
                 "nodesVisited=${snapshot.nodesVisited}/${FacebookReelsConfig.MAX_TRAVERSAL_NODES}"
         )
@@ -465,6 +494,7 @@ object FacebookReelsDetector {
                         rect.right <= state.screenW && rect.bottom <= state.screenH
 
                     val clickable = try { node.isClickable } catch (_: Exception) { false }
+                    val selected = try { node.isSelected } catch (_: Exception) { false }
                     val editable = try { node.isEditable } catch (_: Exception) { false }
                     val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
                     val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
@@ -493,7 +523,7 @@ object FacebookReelsDetector {
                         }
                     }
 
-                    // FIX 3: Excluded non-Reels screens (Notifications, Search, Profile)
+                    // Excluded non-Reels screens (Notifications, Search, Profile, Feed, Watch, Stories)
                     if (state.excludedScreenReason.isEmpty() && completelyOnScreen) {
                         val excludedHit = detectExcludedNonReelsScreen(
                             text = text,
@@ -506,8 +536,18 @@ object FacebookReelsDetector {
                         }
                     }
 
-                    // Full-screen vertical container check
-                    if (widthFrac >= 0.85f && heightFrac >= 0.72f) {
+                    // Full-screen vertical container check using clipped bounds against screen
+                    val clippedWFrac = (rect.right.coerceIn(0, state.screenW) - rect.left.coerceIn(0, state.screenW)).toFloat() / state.screenW
+                    val clippedHFrac = (rect.bottom.coerceIn(0, state.screenH) - rect.top.coerceIn(0, state.screenH)).toFloat() / state.screenH
+                    val clippedArea = clippedWFrac * clippedHFrac
+                    if (clippedArea > state.bestContainerArea) {
+                        state.bestContainerArea = clippedArea
+                        state.bestContainerWFrac = clippedWFrac
+                        state.bestContainerHFrac = clippedHFrac
+                    }
+                    if (clippedWFrac >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
+                        clippedHFrac >= OverlayPlayerConfig.MIN_PLAYER_HEIGHT_FRAC
+                    ) {
                         state.hasFullScreenContainer = true
                     }
 
@@ -520,9 +560,22 @@ object FacebookReelsDetector {
                         }
                     }
 
-                    // Track horizontal bar clickable items (bottom nav / horizontal post action row)
+                    // Track horizontal bar clickable items (bottom/top nav & horizontal post action row)
                     if (clickable && completelyOnScreen) {
                         state.horizontalRowTrackers.add(Pair(leftFrac, centerYFrac))
+                    }
+                    if (completelyOnScreen && (topFrac < 0.18f || topFrac >= 0.86f)) {
+                        val navLabel = desc.ifEmpty { text }
+                        if ((clickable || selected) && navLabel.isNotEmpty()) {
+                            state.navTabCandidates.add(
+                                NavTabCandidate(
+                                    leftFrac = leftFrac,
+                                    centerYFrac = centerYFrac,
+                                    isSelected = selected,
+                                    label = navLabel
+                                )
+                            )
+                        }
                     }
 
                     // Requirement 1: Right-side clickable buttons (x > 0.80 * screenWidth), completely on-screen
@@ -588,6 +641,52 @@ object FacebookReelsDetector {
         }
     }
 
+    private fun detectSelectedNonReelsNavTab(candidates: List<NavTabCandidate>): String {
+        if (candidates.size < FacebookReelsConfig.HORIZONTAL_BAR_MIN_ITEMS) return ""
+        for (tab in candidates) {
+            if (!tab.isSelected) continue
+            val lower = tab.label.trim().lowercase(Locale.US)
+            if (lower.isEmpty() || lower.contains("reels")) continue
+            val isKnownNonReelsTab = lower == "home" ||
+                lower == "watch" ||
+                lower == "video" ||
+                lower == "friends" ||
+                lower == "marketplace" ||
+                lower == "notifications" ||
+                lower == "menu" ||
+                lower == "groups" ||
+                lower == "feeds" ||
+                lower == "profile" ||
+                lower.startsWith("home,") ||
+                lower.startsWith("watch,") ||
+                lower.startsWith("video,") ||
+                lower.startsWith("friends,") ||
+                lower.startsWith("marketplace,") ||
+                lower.startsWith("notifications,") ||
+                lower.startsWith("menu,") ||
+                lower.startsWith("groups,") ||
+                lower.startsWith("feeds,") ||
+                lower.startsWith("profile,")
+            if (!isKnownNonReelsTab) continue
+
+            val sameRowSlots = ArrayList<Float>()
+            for (other in candidates) {
+                if (abs(other.centerYFrac - tab.centerYFrac) <= FacebookReelsConfig.HORIZONTAL_BAR_Y_TOLERANCE) {
+                    if (sameRowSlots.none { existing -> abs(existing - other.leftFrac) < 0.08f }) {
+                        sameRowSlots.add(other.leftFrac)
+                    }
+                }
+            }
+            if (sameRowSlots.size >= FacebookReelsConfig.HORIZONTAL_BAR_MIN_ITEMS &&
+                sameRowSlots.any { it < 0.45f } &&
+                sameRowSlots.any { it > 0.55f }
+            ) {
+                return lower
+            }
+        }
+        return ""
+    }
+
     private fun detectOverlaySheetFreeze(
         cls: String,
         viewId: String,
@@ -632,7 +731,7 @@ object FacebookReelsDetector {
     }
 
     /**
-     * FIX 3: Immediately exclude Notifications, Search, and Profile screens so they never count.
+     * Immediately exclude Notifications, Search, Profile, Home Feed, Watch, and Stories screens.
      */
     private fun detectExcludedNonReelsScreen(
         text: String,
@@ -642,6 +741,25 @@ object FacebookReelsDetector {
     ): String? {
         val lowerText = text.trim().lowercase(Locale.US)
         val lowerDesc = desc.trim().lowercase(Locale.US)
+
+        // Home feed / Watch / Stories markers
+        if (lowerText == "what's on your mind?" ||
+            lowerDesc == "what's on your mind?" ||
+            lowerText.contains("what's on your mind") ||
+            lowerDesc.contains("what's on your mind") ||
+            lowerText == "create story" ||
+            lowerDesc == "create story" ||
+            lowerText == "create a post" ||
+            lowerDesc == "create a post" ||
+            lowerText == "write something here..." ||
+            lowerDesc == "write something here..." ||
+            lowerText.startsWith("write something") ||
+            lowerDesc.startsWith("write something") ||
+            lowerText == "reels and short videos" ||
+            lowerDesc == "reels and short videos"
+        ) {
+            return "feed/watch/stories screen"
+        }
 
         // Notifications screen markers
         if (lowerText == "see previous notifications" ||
