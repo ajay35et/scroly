@@ -82,7 +82,7 @@ object FacebookReelsConfig {
 
     // Identity & state machine timing constants
     const val CAPTION_PREFIX_LENGTH = 40
-    const val MAX_TRAVERSAL_NODES = 600
+    const val MAX_TRAVERSAL_NODES = OverlayPlayerConfig.NODE_BUDGET
     const val ACTIVE_DEBOUNCE_MS = 300L
     const val INACTIVE_DEBOUNCE_MS = 400L
     const val POLL_INTERVAL_MS = 100L
@@ -238,6 +238,12 @@ object FacebookReelsDetector {
         val label: String
     )
 
+    private data class BfsQueueNode(
+        val node: AccessibilityNodeInfo,
+        val depth: Int,
+        val isRoot: Boolean
+    )
+
     private class TraversalState(
         val config: FacebookPackageConfig,
         val screenW: Int,
@@ -258,6 +264,35 @@ object FacebookReelsDetector {
         val horizontalRowTrackers = ArrayList<Pair<Float, Float>>() // (leftFrac, centerYFrac) for bottom/top bar detection
         val navTabCandidates = ArrayList<NavTabCandidate>()
         val settledBottomLeftNodes = ArrayList<SettledBottomLeftNode>()
+    }
+
+    /**
+     * Lightweight root + top-level child structural signature used to skip redundant FB full-tree scans
+     * when idle content events fire without structural layout changes.
+     */
+    fun computeQuickLayoutSignature(root: AccessibilityNodeInfo): Long {
+        var hash = 17L
+        val winId = try { root.windowId } catch (_: Exception) { -1 }
+        val childCount = try { root.childCount } catch (_: Exception) { 0 }
+        hash = hash * 31L + winId
+        hash = hash * 31L + childCount
+        val limit = childCount.coerceAtMost(6)
+        for (i in 0 until limit) {
+            val child = try { root.getChild(i) } catch (_: Exception) { null } ?: continue
+            try {
+                val visible = try { child.isVisibleToUser } catch (_: Exception) { false }
+                val cCount = try { child.childCount } catch (_: Exception) { 0 }
+                val cls = try { child.className?.toString() ?: "" } catch (_: Exception) { "" }
+                val id = try { child.viewIdResourceName ?: "" } catch (_: Exception) { "" }
+                hash = hash * 31L + (if (visible) 1L else 0L)
+                hash = hash * 31L + cCount
+                hash = hash * 31L + cls.hashCode()
+                hash = hash * 31L + id.hashCode()
+            } finally {
+                safeRecycle(child)
+            }
+        }
+        return hash
     }
 
     fun evaluate(
@@ -287,17 +322,129 @@ object FacebookReelsDetector {
             )
         }
 
-        val state = TraversalState(config = config, screenW = screenW, screenH = screenH)
-        traverseTree(root, state)
+        val isPortrait = screenH >= screenW
+        if (!isPortrait && config.reelViewIds.isEmpty()) {
+            return FbReelsLayoutSnapshot(
+                packageName = packageName,
+                profileName = config.profileName,
+                isReelsLayout = false,
+                isSheetFrozen = false,
+                freezeReason = "",
+                excludedScreenReason = "",
+                isAd = false,
+                adMatchedLabel = "",
+                hasConfiguredReelId = false,
+                hasFullScreenContainer = false,
+                hasBottomLeftArea = false,
+                rightColumn = emptyRightColumn("landscape orientation"),
+                identity = FbReelIdentity("", ""),
+                nodesVisited = 0,
+                debugReason = "landscape orientation (not vertical Reels)"
+            )
+        }
 
-        val rightColumn = analyzeRightColumn(state.rawRightCandidates, state.horizontalRowTrackers, config)
+        val state = TraversalState(config = config, screenW = screenW, screenH = screenH)
+
+        // ID-first check for configured freeze-sheet IDs (when calibrated)
+        if (config.freezeSheetViewIds.isNotEmpty()) {
+            for (sheetId in config.freezeSheetViewIds) {
+                val found = try { root.findAccessibilityNodeInfosByViewId(sheetId) } catch (_: Exception) { null }
+                try {
+                    if (!found.isNullOrEmpty()) {
+                        for (n in found) {
+                            state.nodesVisited++
+                            val visible = try { n.isVisibleToUser } catch (_: Exception) { false }
+                            if (visible) {
+                                state.isSheetFrozen = true
+                                state.freezeReason = "configured sheet id ($sheetId)"
+                                break
+                            }
+                        }
+                    }
+                } finally {
+                    if (found != null) {
+                        for (n in found) safeRecycle(n)
+                    }
+                }
+                if (state.isSheetFrozen) break
+            }
+        }
+
+        // ID-first check for configured Reel IDs (when calibrated)
+        if (!state.isSheetFrozen && config.reelViewIds.isNotEmpty()) {
+            val rect = Rect()
+            for (reelId in config.reelViewIds) {
+                val found = try { root.findAccessibilityNodeInfosByViewId(reelId) } catch (_: Exception) { null }
+                try {
+                    if (!found.isNullOrEmpty()) {
+                        for (n in found) {
+                            state.nodesVisited++
+                            val visible = try { n.isVisibleToUser } catch (_: Exception) { false }
+                            if (!visible) continue
+                            n.getBoundsInScreen(rect)
+                            if (rect.width() > 0 && rect.height() > 0 &&
+                                rect.right > 0 && rect.bottom > 0 &&
+                                rect.left < screenW && rect.top < screenH
+                            ) {
+                                state.hasConfiguredReelId = true
+                                val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
+                                val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
+                                val area = clippedWFrac * clippedHFrac
+                                if (area > state.bestContainerArea) {
+                                    state.bestContainerArea = area
+                                    state.bestContainerWFrac = clippedWFrac
+                                    state.bestContainerHFrac = clippedHFrac
+                                }
+                                if (clippedWFrac >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
+                                    clippedHFrac >= OverlayPlayerConfig.MIN_PLAYER_HEIGHT_FRAC
+                                ) {
+                                    state.hasFullScreenContainer = true
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    if (found != null) {
+                        for (n in found) safeRecycle(n)
+                    }
+                }
+            }
+            if (!state.hasConfiguredReelId) {
+                return FbReelsLayoutSnapshot(
+                    packageName = packageName,
+                    profileName = config.profileName,
+                    isReelsLayout = false,
+                    isSheetFrozen = false,
+                    freezeReason = "",
+                    excludedScreenReason = "",
+                    isAd = false,
+                    adMatchedLabel = "",
+                    hasConfiguredReelId = false,
+                    hasFullScreenContainer = false,
+                    hasBottomLeftArea = false,
+                    rightColumn = emptyRightColumn("missing configured reelViewIds"),
+                    identity = FbReelIdentity("", ""),
+                    nodesVisited = state.nodesVisited,
+                    debugReason = "missing configured reelViewIds"
+                )
+            }
+        }
+
+        if (!state.isSheetFrozen) {
+            traverseTreeBoundedBfs(root, state)
+        }
+
+        val rightColumn = if (!state.isSheetFrozen && state.excludedScreenReason.isEmpty()) {
+            analyzeRightColumn(state.rawRightCandidates, state.horizontalRowTrackers, config)
+        } else {
+            emptyRightColumn("aborted on negative signal")
+        }
         val hasBottomLeftArea = state.settledBottomLeftNodes.isNotEmpty()
         val selectedNonReelsTab = detectSelectedNonReelsNavTab(state.navTabCandidates)
         val isExcludedScreen = state.excludedScreenReason.isNotEmpty()
 
         // Portrait full-screen vertical video page + right vertical column (3+ stacked buttons) + bottom-left area
         // (OR an explicitly configured Reel view ID once calibrated from TreeDump)
-        val isPortrait = screenH >= screenW
         val geometryMatched = isPortrait &&
             state.hasFullScreenContainer &&
             rightColumn.matched &&
@@ -462,182 +609,197 @@ object FacebookReelsDetector {
         return lines
     }
 
-    private fun traverseTree(node: AccessibilityNodeInfo, state: TraversalState) {
-        if (state.nodesVisited >= FacebookReelsConfig.MAX_TRAVERSAL_NODES) return
-        state.nodesVisited++
+    private fun traverseTreeBoundedBfs(root: AccessibilityNodeInfo, state: TraversalState) {
+        val queue = ArrayDeque<BfsQueueNode>()
+        queue.addLast(BfsQueueNode(node = root, depth = 0, isRoot = true))
 
         try {
-            val isVisible = try { node.isVisibleToUser } catch (_: Exception) { false }
-            val cls = try { node.className?.toString() ?: "" } catch (_: Exception) { "" }
-            val viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" }
+            while (queue.isNotEmpty() && state.nodesVisited < OverlayPlayerConfig.NODE_BUDGET) {
+                val item = queue.removeFirst()
+                val node = item.node
+                try {
+                    state.nodesVisited++
 
-            if (isVisible) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                val w = rect.width()
-                val h = rect.height()
-                val onScreenPartial = w > 0 && h > 0 &&
-                    rect.right > 0 && rect.bottom > 0 &&
-                    rect.left < state.screenW && rect.top < state.screenH
+                    val isVisible = try { node.isVisibleToUser } catch (_: Exception) { false }
+                    val cls = try { node.className?.toString() ?: "" } catch (_: Exception) { "" }
+                    val viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" }
 
-                if (onScreenPartial) {
-                    val leftFrac = rect.left.toFloat() / state.screenW
-                    val topFrac = rect.top.toFloat() / state.screenH
-                    val rightFrac = rect.right.toFloat() / state.screenW
-                    val bottomFrac = rect.bottom.toFloat() / state.screenH
-                    val widthFrac = w.toFloat() / state.screenW
-                    val heightFrac = h.toFloat() / state.screenH
-                    val centerXFrac = (leftFrac + rightFrac) * 0.5f
-                    val centerYFrac = (topFrac + bottomFrac) * 0.5f
+                    if (isVisible) {
+                        val rect = Rect()
+                        node.getBoundsInScreen(rect)
+                        val w = rect.width()
+                        val h = rect.height()
+                        val onScreenPartial = w > 0 && h > 0 &&
+                            rect.right > 0 && rect.bottom > 0 &&
+                            rect.left < state.screenW && rect.top < state.screenH
 
-                    val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
-                        rect.right <= state.screenW && rect.bottom <= state.screenH
+                        if (onScreenPartial) {
+                            val leftFrac = rect.left.toFloat() / state.screenW
+                            val topFrac = rect.top.toFloat() / state.screenH
+                            val rightFrac = rect.right.toFloat() / state.screenW
+                            val bottomFrac = rect.bottom.toFloat() / state.screenH
+                            val widthFrac = w.toFloat() / state.screenW
+                            val heightFrac = h.toFloat() / state.screenH
+                            val centerXFrac = (leftFrac + rightFrac) * 0.5f
+                            val centerYFrac = (topFrac + bottomFrac) * 0.5f
 
-                    val clickable = try { node.isClickable } catch (_: Exception) { false }
-                    val selected = try { node.isSelected } catch (_: Exception) { false }
-                    val editable = try { node.isEditable } catch (_: Exception) { false }
-                    val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
-                    val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                            val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
+                                rect.right <= state.screenW && rect.bottom <= state.screenH
 
-                    // Configured Reel IDs check (empty initially; ready for calibration)
-                    if (viewId.isNotEmpty() && viewId in state.config.reelViewIds) {
-                        state.hasConfiguredReelId = true
-                    }
+                            val clickable = try { node.isClickable } catch (_: Exception) { false }
+                            val selected = try { node.isSelected } catch (_: Exception) { false }
+                            val editable = try { node.isEditable } catch (_: Exception) { false }
+                            val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                            val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
 
-                    // Requirement 2: Comments panel / Share sheet / Bottom sheet FREEZE detection
-                    if (!state.isSheetFrozen) {
-                        val freezeHit = detectOverlaySheetFreeze(
-                            cls = cls,
-                            viewId = viewId,
-                            editable = editable,
-                            text = text,
-                            desc = desc,
-                            topFrac = topFrac,
-                            heightFrac = heightFrac,
-                            widthFrac = widthFrac,
-                            config = state.config
-                        )
-                        if (freezeHit != null) {
-                            state.isSheetFrozen = true
-                            state.freezeReason = freezeHit
-                        }
-                    }
+                            if (viewId.isNotEmpty() && viewId in state.config.reelViewIds) {
+                                state.hasConfiguredReelId = true
+                            }
 
-                    // Excluded non-Reels screens (Notifications, Search, Profile, Feed, Watch, Stories)
-                    if (state.excludedScreenReason.isEmpty() && completelyOnScreen) {
-                        val excludedHit = detectExcludedNonReelsScreen(
-                            text = text,
-                            desc = desc,
-                            topFrac = topFrac,
-                            leftFrac = leftFrac
-                        )
-                        if (excludedHit != null) {
-                            state.excludedScreenReason = excludedHit
-                        }
-                    }
-
-                    // Full-screen vertical container check using clipped bounds against screen
-                    val clippedWFrac = (rect.right.coerceIn(0, state.screenW) - rect.left.coerceIn(0, state.screenW)).toFloat() / state.screenW
-                    val clippedHFrac = (rect.bottom.coerceIn(0, state.screenH) - rect.top.coerceIn(0, state.screenH)).toFloat() / state.screenH
-                    val clippedArea = clippedWFrac * clippedHFrac
-                    if (clippedArea > state.bestContainerArea) {
-                        state.bestContainerArea = clippedArea
-                        state.bestContainerWFrac = clippedWFrac
-                        state.bestContainerHFrac = clippedHFrac
-                    }
-                    if (clippedWFrac >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
-                        clippedHFrac >= OverlayPlayerConfig.MIN_PLAYER_HEIGHT_FRAC
-                    ) {
-                        state.hasFullScreenContainer = true
-                    }
-
-                    // Requirement 5: Exact match ad check ("Sponsored" or "Ad" ONLY, never substring)
-                    if (!state.isAd && completelyOnScreen && leftFrac < 0.70f && topFrac >= 0.55f && bottomFrac <= 0.98f) {
-                        val exactAd = matchExactAdLabel(text, desc)
-                        if (exactAd != null) {
-                            state.isAd = true
-                            state.adMatchedLabel = exactAd
-                        }
-                    }
-
-                    // Track horizontal bar clickable items (bottom/top nav & horizontal post action row)
-                    if (clickable && completelyOnScreen) {
-                        state.horizontalRowTrackers.add(Pair(leftFrac, centerYFrac))
-                    }
-                    if (completelyOnScreen && (topFrac < 0.18f || topFrac >= 0.86f)) {
-                        val navLabel = desc.ifEmpty { text }
-                        if ((clickable || selected) && navLabel.isNotEmpty()) {
-                            state.navTabCandidates.add(
-                                NavTabCandidate(
-                                    leftFrac = leftFrac,
-                                    centerYFrac = centerYFrac,
-                                    isSelected = selected,
-                                    label = navLabel
-                                )
-                            )
-                        }
-                    }
-
-                    // Requirement 1: Right-side clickable buttons (x > 0.80 * screenWidth), completely on-screen
-                    if (clickable && completelyOnScreen && leftFrac > state.config.rightColMinX) {
-                        state.rawRightCandidates.add(
-                            FbRightColNode(
-                                rect = rect,
-                                leftFrac = leftFrac,
+                            // Early stop on comment/share bottom sheet freeze
+                            val freezeHit = detectOverlaySheetFreeze(
+                                cls = cls,
+                                viewId = viewId,
+                                editable = editable,
+                                text = text,
+                                desc = desc,
                                 topFrac = topFrac,
-                                rightFrac = rightFrac,
-                                bottomFrac = bottomFrac,
-                                centerXFrac = centerXFrac,
-                                centerYFrac = centerYFrac,
-                                widthFrac = widthFrac,
                                 heightFrac = heightFrac,
-                                viewId = viewId,
-                                className = cls,
-                                text = text,
-                                contentDesc = desc
+                                widthFrac = widthFrac,
+                                config = state.config
                             )
-                        )
+                            if (freezeHit != null) {
+                                state.isSheetFrozen = true
+                                state.freezeReason = freezeHit
+                                break
+                            }
+
+                            // Early stop on excluded non-Reels screens (Notifications, Search, Profile, Feed, Watch, Stories)
+                            if (completelyOnScreen) {
+                                val excludedHit = detectExcludedNonReelsScreen(
+                                    text = text,
+                                    desc = desc,
+                                    topFrac = topFrac,
+                                    leftFrac = leftFrac
+                                )
+                                if (excludedHit != null) {
+                                    state.excludedScreenReason = excludedHit
+                                    break
+                                }
+                            }
+
+                            // Full-screen vertical container check using clipped bounds against screen
+                            val clippedWFrac = (rect.right.coerceIn(0, state.screenW) - rect.left.coerceIn(0, state.screenW)).toFloat() / state.screenW
+                            val clippedHFrac = (rect.bottom.coerceIn(0, state.screenH) - rect.top.coerceIn(0, state.screenH)).toFloat() / state.screenH
+                            val clippedArea = clippedWFrac * clippedHFrac
+                            if (clippedArea > state.bestContainerArea) {
+                                state.bestContainerArea = clippedArea
+                                state.bestContainerWFrac = clippedWFrac
+                                state.bestContainerHFrac = clippedHFrac
+                            }
+                            if (clippedWFrac >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
+                                clippedHFrac >= OverlayPlayerConfig.MIN_PLAYER_HEIGHT_FRAC
+                            ) {
+                                state.hasFullScreenContainer = true
+                            }
+
+                            // Exact match ad check ("Sponsored" or "Ad" ONLY, never substring)
+                            if (!state.isAd && completelyOnScreen && leftFrac < 0.70f && topFrac >= 0.55f && bottomFrac <= 0.98f) {
+                                val exactAd = matchExactAdLabel(text, desc)
+                                if (exactAd != null) {
+                                    state.isAd = true
+                                    state.adMatchedLabel = exactAd
+                                }
+                            }
+
+                            // Track horizontal bar clickable items (bottom/top nav & horizontal post action row)
+                            if (clickable && completelyOnScreen) {
+                                state.horizontalRowTrackers.add(Pair(leftFrac, centerYFrac))
+                            }
+                            if (completelyOnScreen && (topFrac < 0.18f || topFrac >= 0.86f)) {
+                                val navLabel = desc.ifEmpty { text }
+                                if ((clickable || selected) && navLabel.isNotEmpty()) {
+                                    state.navTabCandidates.add(
+                                        NavTabCandidate(
+                                            leftFrac = leftFrac,
+                                            centerYFrac = centerYFrac,
+                                            isSelected = selected,
+                                            label = navLabel
+                                        )
+                                    )
+                                }
+                            }
+
+                            // Right-side clickable buttons (x > 0.80 * screenWidth), completely on-screen
+                            if (clickable && completelyOnScreen && leftFrac > state.config.rightColMinX) {
+                                state.rawRightCandidates.add(
+                                    FbRightColNode(
+                                        rect = rect,
+                                        leftFrac = leftFrac,
+                                        topFrac = topFrac,
+                                        rightFrac = rightFrac,
+                                        bottomFrac = bottomFrac,
+                                        centerXFrac = centerXFrac,
+                                        centerYFrac = centerYFrac,
+                                        widthFrac = widthFrac,
+                                        heightFrac = heightFrac,
+                                        viewId = viewId,
+                                        className = cls,
+                                        text = text,
+                                        contentDesc = desc
+                                    )
+                                )
+                            }
+
+                            // Settled bottom-left zone ONLY (visible=true, completely on screen, leftFrac < 0.60, topFrac in 0.65..0.99)
+                            if (completelyOnScreen &&
+                                leftFrac < state.config.bottomLeftMaxLeftFrac &&
+                                topFrac >= state.config.bottomLeftMinTopFrac &&
+                                topFrac <= state.config.bottomLeftMaxTopFrac &&
+                                (text.isNotEmpty() || desc.isNotEmpty())
+                            ) {
+                                state.settledBottomLeftNodes.add(
+                                    SettledBottomLeftNode(
+                                        leftFrac = leftFrac,
+                                        topFrac = topFrac,
+                                        rightFrac = rightFrac,
+                                        bottomFrac = bottomFrac,
+                                        clickable = clickable,
+                                        className = cls,
+                                        viewId = viewId,
+                                        text = text,
+                                        contentDesc = desc
+                                    )
+                                )
+                            }
+                        }
                     }
 
-                    // Requirement 4: Settled bottom-left zone ONLY (visible=true, completely on screen,
-                    // leftFrac < 0.60, topFrac in 0.65..0.95)
-                    if (completelyOnScreen &&
-                        leftFrac < state.config.bottomLeftMaxLeftFrac &&
-                        topFrac >= state.config.bottomLeftMinTopFrac &&
-                        topFrac <= state.config.bottomLeftMaxTopFrac &&
-                        (text.isNotEmpty() || desc.isNotEmpty())
-                    ) {
-                        state.settledBottomLeftNodes.add(
-                            SettledBottomLeftNode(
-                                leftFrac = leftFrac,
-                                topFrac = topFrac,
-                                rightFrac = rightFrac,
-                                bottomFrac = bottomFrac,
-                                clickable = clickable,
-                                className = cls,
-                                viewId = viewId,
-                                text = text,
-                                contentDesc = desc
-                            )
-                        )
+                    if (item.depth < OverlayPlayerConfig.MAX_DEPTH) {
+                        val childCount = try { node.childCount } catch (_: Exception) { 0 }
+                        for (i in 0 until childCount) {
+                            if (state.nodesVisited + queue.size >= OverlayPlayerConfig.NODE_BUDGET) break
+                            val child = try { node.getChild(i) } catch (_: Exception) { null }
+                            if (child != null) {
+                                queue.addLast(BfsQueueNode(node = child, depth = item.depth + 1, isRoot = false))
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Continue traversal safely if a transient node fails
+                } finally {
+                    if (!item.isRoot) {
+                        safeRecycle(node)
                     }
                 }
             }
-
-            val childCount = try { node.childCount } catch (_: Exception) { 0 }
-            for (i in 0 until childCount) {
-                if (state.nodesVisited >= FacebookReelsConfig.MAX_TRAVERSAL_NODES) break
-                val child = try { node.getChild(i) } catch (_: Exception) { null }
-                if (child != null) {
-                    try {
-                        traverseTree(child, state)
-                    } finally {
-                        safeRecycle(child)
-                    }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (!leftover.isRoot) {
+                    safeRecycle(leftover.node)
                 }
             }
-        } catch (_: Exception) {
-            // Continue traversal safely if a transient node fails
         }
     }
 

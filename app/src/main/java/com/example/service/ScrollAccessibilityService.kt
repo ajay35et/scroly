@@ -8,23 +8,21 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Rect
 import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.os.Looper
-import android.os.Process
+import android.os.PowerManager
 import android.util.Log
-import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.example.ScrollApplication
 import com.example.utils.DebugLogManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,7 +31,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 
 /**
@@ -202,6 +205,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         val selectedNonReelsTab: String = "",
         val isTransitioning: Boolean,
         val identity: ReelIdentity,
+        val nodesVisited: Int = 0,
         val debugReason: String
     ) {
         val isOverlayReelsVisible: Boolean
@@ -218,15 +222,144 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
+    private data class ScrollEventData(
+        val packageName: String,
+        val eventClass: String,
+        val sourceViewId: String,
+        val sourceClass: String,
+        val scrollX: Int,
+        val scrollY: Int,
+        val scrollDeltaX: Int,
+        val scrollDeltaY: Int,
+        val fromIndex: Int,
+        val toIndex: Int,
+        val timestampMs: Long
+    )
+
+    private class PerfStatsTracker {
+        private var windowStartMs: Long = System.currentTimeMillis()
+        private var scans: Int = 0
+        private var totalDurationMs: Double = 0.0
+        private var maxDurationMs: Double = 0.0
+        private var totalNodesVisited: Long = 0L
+        private var lastSlowWarnMs: Long = 0L
+
+        fun recordScan(
+            durationMs: Double,
+            nodesVisited: Int,
+            platformName: String,
+            nowMs: Long,
+            logger: (String) -> Unit
+        ) {
+            scans++
+            totalDurationMs += durationMs
+            if (durationMs > maxDurationMs) {
+                maxDurationMs = durationMs
+            }
+            totalNodesVisited += nodesVisited.toLong()
+
+            if (durationMs > OverlayPlayerConfig.SLOW_SCAN_WARN_MS &&
+                nowMs - lastSlowWarnMs >= OverlayPlayerConfig.SLOW_SCAN_WARN_THROTTLE_MS
+            ) {
+                lastSlowWarnMs = nowMs
+                logger(
+                    String.format(
+                        Locale.US,
+                        "PerfWarn: slow %s scan took %.2fms (>%.0fms), nodes=%d",
+                        platformName,
+                        durationMs,
+                        OverlayPlayerConfig.SLOW_SCAN_WARN_MS,
+                        nodesVisited
+                    )
+                )
+            }
+
+            val windowElapsedMs = nowMs - windowStartMs
+            if (windowElapsedMs >= OverlayPlayerConfig.PERF_SUMMARY_INTERVAL_MS && scans > 0) {
+                val elapsedSec = (windowElapsedMs.coerceAtLeast(1L)) / 1000.0
+                val scansPerSec = scans.toDouble() / elapsedSec
+                val avgMs = totalDurationMs / scans.toDouble()
+                val nodesAvg = totalNodesVisited.toDouble() / scans.toDouble()
+                logger(
+                    String.format(
+                        Locale.US,
+                        "PerfStats: scans=%d, avg=%.2fms, max=%.2fms, nodes avg=%.1f, scans/sec=%.2f",
+                        scans,
+                        avgMs,
+                        maxDurationMs,
+                        nodesAvg,
+                        scansPerSec
+                    )
+                )
+                windowStartMs = nowMs
+                scans = 0
+                totalDurationMs = 0.0
+                maxDurationMs = 0.0
+                totalNodesVisited = 0L
+            }
+        }
+
+        fun resetWindow(nowMs: Long = System.currentTimeMillis()) {
+            windowStartMs = nowMs
+            scans = 0
+            totalDurationMs = 0.0
+            maxDurationMs = 0.0
+            totalNodesVisited = 0L
+        }
+    }
+
+    private sealed interface DetectionEvalPayload {
+        data class NullWindow(
+            val isWindowStateChanged: Boolean,
+            val now: Long
+        ) : DetectionEvalPayload
+
+        data class ExternalPackage(
+            val topPkg: String,
+            val isWindowStateChanged: Boolean,
+            val now: Long
+        ) : DetectionEvalPayload
+
+        data class InstagramFrame(
+            val topPkg: String,
+            val snapshot: ReelsLayoutSnapshot?,
+            val scrollEvents: List<ScrollEventData>,
+            val isWindowStateChanged: Boolean,
+            val now: Long
+        ) : DetectionEvalPayload
+
+        data class YouTubeFrame(
+            val topPkg: String,
+            val snapshot: YtShortsLayoutSnapshot?,
+            val scrollEvents: List<ScrollEventData>,
+            val isWindowStateChanged: Boolean,
+            val now: Long
+        ) : DetectionEvalPayload
+
+        data class FacebookFrame(
+            val topPkg: String,
+            val snapshot: FbReelsLayoutSnapshot?,
+            val scrollEvents: List<ScrollEventData>,
+            val isWindowStateChanged: Boolean,
+            val now: Long
+        ) : DetectionEvalPayload
+    }
+
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.Main + serviceJob)
     @OptIn(ExperimentalCoroutinesApi::class)
     private val fileLogDispatcher = Dispatchers.IO.limitedParallelism(1)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val detectDispatcher = Dispatchers.Default.limitedParallelism(1)
 
     // Cached configurations for zero-latency enforcement checks
+    @Volatile
     private var cachedDailyGoal = 200
+    @Volatile
     private var cachedTodayTotal = 0
+    @Volatile
     private var cachedDailyProtectionEnabled = false
+    @Volatile
     private var cachedVibrationsEnabled = true
     private var lastRoastTime = 0L
 
@@ -237,13 +370,15 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var lastScrollToIndex = -1
 
     // Instagram Reels state machine
+    @Volatile
     private var reelsState: ReelsState = ReelsState.INACTIVE
+    @Volatile
     private var reelsPresentSinceMs: Long? = null
+    @Volatile
     private var reelsMissingSinceMs: Long? = null
-    private var pendingActiveJob: Job? = null
-    private var pendingInactiveJob: Job? = null
-    private var pendingIdentityJob: Job? = null
+    @Volatile
     private var pendingIdentityCandidate: ReelIdentity? = null
+    private var pendingIdentitySinceMs: Long = 0L
     private var pendingInitialReelCount = false
 
     // Instagram Reels counting & duplicate protection
@@ -251,9 +386,9 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var lastInstagramCountTimeMs = 0L
     private var lastFingerSwipeScrollTimeMs = 0L
     private var hasUnconsumedFingerSwipe = false
-    private var lastTreeScanTimeMs = 0L
 
     // Debug TreeDump & ReelCount file-log state
+    @Volatile
     private var lastTreeDumpTimeMs = 0L
     private var lastNonReelsReasonLogTimeMs = 0L
     private var countdownDumpJob: Job? = null
@@ -261,53 +396,47 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var serviceStopJob: Job? = null
 
     // YouTube Shorts state machine & counting (reel_recycler + right-side vertical column fingerprint)
+    @Volatile
     private var ytShortsState: ReelsState = ReelsState.INACTIVE
+    @Volatile
     private var ytPresentSinceMs: Long? = null
+    @Volatile
     private var ytMissingSinceMs: Long? = null
-    private var ytPendingActiveJob: Job? = null
-    private var ytPendingInactiveJob: Job? = null
 
-    // BUG 1: Active 100ms Handler polling during PENDING (does not rely on accessibility events arriving)
-    private val ytPollHandler = Handler(Looper.getMainLooper())
+    @Volatile
     private var ytPendingCount = false
     private var ytPendingStartedAtMs = 0L
     private var ytPendingReason = ""
     private var ytStableIdentity: YtShortIdentity? = null
     private var ytStableSinceMs = 0L
-    private val ytPendingPollRunnable = object : Runnable {
-        override fun run() {
-            pollYtPendingIdentity()
-        }
-    }
 
     // Last 3 counted YouTube Short identities (duplicate protection)
     private val ytRecentCountedIdentities = ArrayDeque<YtShortIdentity>()
     private var lastCountedYtShortIdentity: YtShortIdentity? = null
     private var lastYtCountTimeMs = 0L
     private var lastYtScrollHintTimeMs = 0L
-    private var lastYtTreeScanTimeMs = 0L
     private var lastYtNonShortsReasonLogTimeMs = 0L
 
     // Legacy YouTube Shorts cache fields (kept intact for reference)
     private var lastYtShortsCheckTime = 0L
     private var cachedIsYtShorts = false
 
-    // Facebook Reels state machine & background HandlerThread worker (com.facebook.katana & com.facebook.lite)
-    private val fbWorkerLock = Any()
-    private var fbWorkerThread: HandlerThread? = null
-    private var fbWorkerHandler: Handler? = null
+    // Facebook Reels state machine & unified-loop state (com.facebook.katana & com.facebook.lite)
     @Volatile
     private var isServiceDestroyed = false
     @Volatile
     private var fbInForeground = false
     @Volatile
     private var fbReelsState: ReelsState = ReelsState.INACTIVE
+    @Volatile
     private var fbIsFrozen = false
+    @Volatile
     private var fbPresentSinceMs: Long? = null
+    @Volatile
     private var fbMissingSinceMs: Long? = null
     private var fbActivePackageName: String = FacebookReelsConfig.PACKAGE_MAIN
 
-    // Facebook Reels PENDING 100ms polling & stability state (accessed strictly on fbWorkerHandler)
+    @Volatile
     private var fbPendingCount = false
     private var fbPendingStartedAtMs = 0L
     private var fbPendingReason = ""
@@ -316,17 +445,7 @@ class ScrollAccessibilityService : AccessibilityService() {
     private val fbRecentCountedIdentities = ArrayDeque<FbReelIdentity>()
     private var lastCountedFbReelIdentity: FbReelIdentity? = null
     private var lastFbCountTimeMs = 0L
-    private var lastFbTreeScanTimeMs = 0L
     private var lastFbNonReelsReasonLogTimeMs = 0L
-
-    private var fbPendingEventEvalRunnable: Runnable? = null
-    private val fbActiveCheckRunnable = Runnable { verifyFbActiveDebounceOnWorker() }
-    private val fbInactiveCheckRunnable = Runnable { verifyFbInactiveDebounceOnWorker() }
-    private val fbPendingPollRunnable = object : Runnable {
-        override fun run() {
-            pollFbPendingIdentityOnWorker()
-        }
-    }
 
     private enum class SocialPlatform(val logName: String) {
         INSTAGRAM("instagram"),
@@ -339,298 +458,165 @@ class ScrollAccessibilityService : AccessibilityService() {
         val root: AccessibilityNodeInfo
     )
 
-    // Separate overlay visibility tracking (show after 300ms stable; hide immediately on miss/exit)
+    // Separate overlay visibility tracking (show after 300ms stable; hide immediately on miss)
+    @Volatile
     private var instaOverlayPresentSinceMs: Long? = null
-    private var instaOverlayPendingShowJob: Job? = null
-
+    @Volatile
     private var ytOverlayPresentSinceMs: Long? = null
-    private var ytOverlayPendingShowJob: Job? = null
-
     @Volatile
     private var fbOverlayPresentSinceMs: Long? = null
-    private val fbOverlayShowRunnable = Runnable { verifyFbOverlayShowOnWorker() }
 
-    private var overlayGuardJob: Job? = null
     private var overlayGuardNullTicks: Int = 0
     private var overlayGuardFirstNullMs: Long = 0L
     @Volatile
     private var lastOverlayVisibilityChangeMs: Long = 0L
 
-    // Screen-off receiver to reset active Reels & Shorts state while preserving last counted identities
+    // Single background detection loop state & IPC/event coalescing
+    private val detectWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private var detectionLoopJob: Job? = null
+    @Volatile
+    private var isScreenOn: Boolean = true
+    @Volatile
+    private var foregroundHintPkg: String = ""
+    private val eventSeq = AtomicLong(0L)
+    private val lastBurstSignalMs = AtomicLong(0L)
+    private val pendingWindowStateChanged = AtomicBoolean(false)
+    private val pendingWindowsChanged = AtomicBoolean(false)
+    private val pendingContentChanged = AtomicBoolean(false)
+    private val pendingScrollEvents = ConcurrentLinkedQueue<ScrollEventData>()
+    @Volatile
+    private var lastRootRefreshTimeMs: Long = 0L
+    private val perfStatsTracker = PerfStatsTracker()
+
+    // Screen on/off receiver: stop detection loop & reset on SCREEN_OFF; resume on SCREEN_ON if needed
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                logReelCount("screen off -> resetting IG Reels, YT Shorts & FB Reels state to INACTIVE (preserving lastCountedIdentity)")
-                hideAllOverlays(reason = "window changed", packageName = _currentApp.value)
-                resetReelsRuntimeState(preserveLastCountedIdentity = true)
-                resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "screen_off")
-                scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "screen_off")
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenOn = false
+                    stopDetectionLoop()
+                    logReelCount("screen off -> resetting IG Reels, YT Shorts & FB Reels state to INACTIVE (preserving lastCountedIdentity)")
+                    hideAllOverlays(reason = "window changed", packageName = _currentApp.value)
+                    resetReelsRuntimeState(preserveLastCountedIdentity = true)
+                    resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "screen_off")
+                    resetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "screen_off")
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenOn = true
+                    if (shouldDetectionLoopStayActive()) {
+                        lastBurstSignalMs.set(System.currentTimeMillis())
+                        eventSeq.incrementAndGet()
+                        ensureDetectionLoopRunning()
+                        detectWakeChannel.trySend(Unit)
+                    }
+                }
             }
         }
     }
     private var isScreenReceiverRegistered = false
 
-    override fun onKeyEvent(event: KeyEvent?): Boolean {
-        if (event != null &&
-            event.action == KeyEvent.ACTION_DOWN &&
-            event.keyCode == KeyEvent.KEYCODE_BACK
-        ) {
-            onBackKeyDetected()
-        }
-        return false
-    }
-
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
+        if (event == null || isServiceDestroyed) return
 
         val eventType = event.eventType
         if (eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) return
 
         val isWindowStateChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         val isWindowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        val isWindowEvent = isWindowStateChanged || isWindowsChanged
+        val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        val isContentChanged = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
 
         val eventPkg = event.packageName?.toString() ?: ""
-        var packageName = eventPkg
+        val eventClass = event.className?.toString() ?: ""
+        val now = System.currentTimeMillis()
 
-        // Our own floating counter fires content/text events every time its number changes.
-        // Never treat them as "user switched app". Only our own Activity opening or windows change matters.
+        // Ignore our own overlay View updates; only our own Activity opening or windows change matters.
         if (eventPkg == applicationContext.packageName) {
-            val isOwnActivityOpened = isWindowStateChanged &&
-                    event.className?.toString()?.endsWith("Activity") == true
+            val isOwnActivityOpened = isWindowStateChanged && eventClass.endsWith("Activity")
             if (!isOwnActivityOpened && !isWindowsChanged) return
-        }
-
-        // Immediate check on EVERY TYPE_WINDOW_STATE_CHANGED and TYPE_WINDOWS_CHANGED (any package)
-        if (isWindowEvent) {
-            val topWindow = getTopApplicationWindow()
-            if (topWindow != null) {
-                val topPkg = topWindow.packageName
-                try {
-                    if (isTransientAppDialogPackage(topPkg)) {
-                        return
-                    }
-                    if (!isSupportedSocialPackage(topPkg)) {
-                        onLeftSupportedApps(topPkg, reason = "window changed", elapsedMs = 0L)
-                        if (isWindowStateChanged) {
-                            val isIgnoredPkg = isHomeOrRecentsPackage(topPkg) ||
-                                    topPkg.contains("systemui", ignoreCase = true) ||
-                                    isInputMethodPackage(topPkg) ||
-                                    topPkg == "android"
-                            if (!isIgnoredPkg) {
-                                scheduleServiceStop()
-                            }
-                        }
-                        return
-                    }
-
-                    // Top application window is a supported social app (IG / YT / FB).
-                    // Keyboard or notification shade events inside the app must NOT count as leaving.
-                    if (isInputMethodPackage(eventPkg) || eventPkg.contains("systemui", ignoreCase = true)) {
-                        return
-                    }
-
-                    val isRecentSelfOverlayEvent = isWindowsChanged && (
-                        eventPkg == applicationContext.packageName ||
-                            (eventPkg.isEmpty() && System.currentTimeMillis() - lastOverlayVisibilityChangeMs < 600L)
-                    )
-                    if (isRecentSelfOverlayEvent) {
-                        return
-                    }
-
-                    val topPlatform = platformOf(topPkg)
-                    val visiblePlatform = currentVisibleOverlayPlatform()
-                    if (visiblePlatform != null && topPlatform != null && visiblePlatform != topPlatform) {
-                        hideOverlayForPlatform(
-                            platform = visiblePlatform,
-                            reason = "other app",
-                            packageName = topPkg
-                        )
-                    } else if (hasAnyVisibleOverlay()) {
-                        ensureOverlayGuardRunning()
-                    }
-
-                    packageName = topPkg
-                } finally {
-                    safeRecycle(topWindow.root)
-                }
-            } else {
-                // Top window unreadable (null). If a non-supported app explicitly fired a window change,
-                // hide immediately; otherwise let the 100ms guard hide after 2 consecutive null checks.
-                if (eventPkg.isNotEmpty() &&
-                    !isSupportedSocialPackage(eventPkg) &&
-                    !isTransientOverlayPackage(eventPkg)
-                ) {
-                    onLeftSupportedApps(eventPkg, reason = "window changed", elapsedMs = 0L)
-                    if (isWindowStateChanged && !isHomeOrRecentsPackage(eventPkg)) {
-                        scheduleServiceStop()
-                    }
-                    return
-                }
-                if (hasAnyVisibleOverlay()) {
-                    ensureOverlayGuardRunning()
-                }
-                if (packageName.isEmpty()) return
-            }
-        }
-
-        if (packageName.isEmpty()) return
-
-        if (!isSupportedSocialPackage(packageName)) {
-            if (isInputMethodPackage(packageName) ||
-                isTransientAppDialogPackage(packageName) ||
-                packageName.contains("systemui", ignoreCase = true)
-            ) {
+            if (isWindowsChanged && !isOwnActivityOpened && now - lastOverlayVisibilityChangeMs < 600L) {
                 return
             }
+        }
 
-            val topWindow = getTopApplicationWindow()
-            if (topWindow == null) {
-                if (hasAnyVisibleOverlay()) {
-                    ensureOverlayGuardRunning()
-                }
-                return
-            }
-            val topPkg = topWindow.packageName
-            safeRecycle(topWindow.root)
-
-            if (isTransientAppDialogPackage(topPkg)) {
-                return
-            }
-            if (!isSupportedSocialPackage(topPkg)) {
-                onLeftSupportedApps(topPkg, reason = "other app", elapsedMs = 0L)
-            }
+        if (isWindowsChanged && eventPkg.isEmpty() && now - lastOverlayVisibilityChangeMs < 600L) {
             return
         }
 
-        // Package is IG / YT / FB: verify the real top application window from `windows`
-        val topWindow = getTopApplicationWindow()
-        if (topWindow == null) {
-            if (hasAnyVisibleOverlay()) {
-                ensureOverlayGuardRunning()
+        // Keyboard or notification shade events must never trigger app-exit or tree scans
+        if (isInputMethodPackage(eventPkg) || eventPkg.contains("systemui", ignoreCase = true)) {
+            return
+        }
+
+        // Fast zero-IPC exit when OS announces an explicit external non-transient window switch
+        if (isWindowStateChanged &&
+            eventPkg.isNotEmpty() &&
+            !isSupportedSocialPackage(eventPkg) &&
+            !isTransientOverlayPackage(eventPkg)
+        ) {
+            foregroundHintPkg = ""
+            onLeftSupportedApps(eventPkg, reason = "window changed", elapsedMs = 0L)
+            if (!isHomeOrRecentsPackage(eventPkg)) {
+                scheduleServiceStop()
             }
+            stopDetectionLoop()
             return
         }
 
-        val topPkg = topWindow.packageName
-        if (isTransientAppDialogPackage(topPkg)) {
-            safeRecycle(topWindow.root)
-            return
+        if (isSupportedSocialPackage(eventPkg)) {
+            foregroundHintPkg = eventPkg
+            serviceStopJob?.cancel()
         }
-        if (!isSupportedSocialPackage(topPkg)) {
-            safeRecycle(topWindow.root)
-            if (isSupportedSocialPackage(_currentApp.value) || hasAnyVisibleOverlay()) {
-                onLeftSupportedApps(topPkg, reason = "other app", elapsedMs = 0L)
+
+        if (isScrollEvent) {
+            val src = try { event.source } catch (_: Exception) { null }
+            val srcId = try { src?.viewIdResourceName ?: "" } catch (_: Exception) { "" }
+            val srcCls = try { src?.className?.toString() ?: "" } catch (_: Exception) { "" }
+            safeRecycle(src)
+
+            val deltaX = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) event.scrollDeltaX else 0
+            val deltaY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) event.scrollDeltaY else -1
+
+            // Bound queue to avoid stale scroll accumulation under burst load
+            while (pendingScrollEvents.size >= 16) {
+                pendingScrollEvents.poll()
             }
-            return
-        }
-        if (!isSameSupportedPlatform(topPkg, packageName)) {
-            safeRecycle(topWindow.root)
-            return
-        }
-
-        serviceStopJob?.cancel()
-        updateCurrentApp(topPkg)
-        startMonitoringService()
-        if (hasAnyVisibleOverlay()) {
-            ensureOverlayGuardRunning()
-        }
-
-        val isYouTube = topPkg.contains("youtube", ignoreCase = true)
-        val isFacebook = FacebookReelsConfig.isSupportedFacebookPackage(topPkg)
-
-        // =====================================================================
-        // YOUTUBE SHORTS — LAYOUT FINGERPRINT STATE MACHINE & COUNTING
-        // =====================================================================
-        if (isYouTube) {
-            resetInstaOverlayTracking()
-            resetFbOverlayTracking()
-            resetReelsRuntimeState(preserveLastCountedIdentity = true)
-            scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_youtube")
-            handleYouTubeAccessibilityEvent(event, topWindow)
-            return
-        }
-
-        // =====================================================================
-        // FACEBOOK REELS — GEOMETRY FINGERPRINT STATE MACHINE & 100ms POLLING
-        // (com.facebook.katana & com.facebook.lite, background HandlerThread)
-        // =====================================================================
-        if (isFacebook) {
-            safeRecycle(topWindow.root)
-            fbInForeground = true
-            resetInstaOverlayTracking()
-            resetYtOverlayTracking()
-            resetReelsRuntimeState(preserveLastCountedIdentity = true)
-            resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_facebook")
-            updateYtShortsActive(false)
-            handleFacebookAccessibilityEvent(event, topPkg)
-            return
-        }
-
-        // =====================================================================
-        // INSTAGRAM REELS ONLY — STATE MACHINE & COUNTING
-        // =====================================================================
-        try {
-            resetYtOverlayTracking()
-            resetFbOverlayTracking()
-            resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_instagram")
-            updateYtShortsActive(false)
-            scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_instagram")
-
-            // Throttle tree inspection on rapid content-change bursts, but never skip scroll/window transitions.
-            val now = System.currentTimeMillis()
-            val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
-            val isHighPriorityEvent = isWindowStateChanged || isScrollEvent ||
-                (isWindowsChanged && hasAnyVisibleOverlay())
-            if (!isHighPriorityEvent && now - lastTreeScanTimeMs < InstagramReelsConfig.TREE_SCAN_MIN_INTERVAL_MS) {
-                return
-            }
-            lastTreeScanTimeMs = now
-
-            val root = topWindow.root
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = inspectInstagramReelsLayout(root, screenW, screenH)
-
-            if (isScrollEvent) {
-                handleInstagramScrollEvent(event, snapshot)
-            }
-
-            // STEP 1: On-demand TreeDump when Instagram Reels is open
-            maybeTriggerTreeDump(root, snapshot)
-
-            // Separate overlay visibility tracker (300ms stable show; immediate hide on miss)
-            val metrics = snapshot.overlayDebugMetrics()
-            val hasLargePlayerContainer = snapshot.hasFullScreenClipsPager &&
-                !snapshot.hasExcludedScreenId &&
-                !snapshot.hasVisibleEditText &&
-                !snapshot.hasCommentThreadEditText &&
-                snapshot.selectedNonReelsTab.isEmpty()
-
-            if (isWindowStateChanged && !snapshot.isOverlayReelsVisible) {
-                hideOverlayForPlatform(
-                    platform = SocialPlatform.INSTAGRAM,
-                    reason = "window changed (${snapshot.debugReason})",
-                    packageName = topPkg,
-                    debugMetrics = metrics
+            pendingScrollEvents.offer(
+                ScrollEventData(
+                    packageName = eventPkg,
+                    eventClass = eventClass,
+                    sourceViewId = srcId,
+                    sourceClass = srcCls,
+                    scrollX = event.scrollX,
+                    scrollY = event.scrollY,
+                    scrollDeltaX = deltaX,
+                    scrollDeltaY = deltaY,
+                    fromIndex = event.fromIndex,
+                    toIndex = event.toIndex,
+                    timestampMs = now
                 )
-            } else {
-                updateInstaOverlayOnSnapshot(
-                    isMatched = snapshot.isOverlayReelsVisible,
-                    isScrollEvent = isScrollEvent,
-                    hasLargePlayerContainer = hasLargePlayerContainer,
-                    packageName = topPkg,
-                    debugMetrics = metrics,
-                    missReason = snapshot.debugReason,
-                    now = now
-                )
-            }
+            )
+            lastBurstSignalMs.set(now)
+        }
 
-            // STEP 2: Feed layout fingerprint snapshot into Reels state machine
-            processReelsStateMachine(snapshot, now)
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error processing Instagram accessibility tree", e)
-        } finally {
-            safeRecycle(topWindow.root)
+        if (isWindowStateChanged) {
+            pendingWindowStateChanged.set(true)
+            lastBurstSignalMs.set(now)
+        }
+        if (isWindowsChanged) {
+            pendingWindowsChanged.set(true)
+            lastBurstSignalMs.set(now)
+        }
+        if (isContentChanged) {
+            pendingContentChanged.set(true)
+        }
+
+        if (isScreenOn && (shouldDetectionLoopStayActive() || isWindowStateChanged || isWindowsChanged)) {
+            eventSeq.incrementAndGet()
+            if (isSupportedSocialPackage(eventPkg) || shouldDetectionLoopStayActive()) {
+                ensureDetectionLoopRunning()
+                detectWakeChannel.trySend(Unit)
+            }
         }
     }
 
@@ -674,33 +660,35 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun captureCountdownDumpIfSupportedApp(reason: String, facebookOnly: Boolean = false) {
-        val topWindow = getTopApplicationWindow()
-        val rootPkg = topWindow?.packageName ?: ""
-        val effectivePkg = rootPkg.ifEmpty { _currentApp.value }
-        val isFacebookPkg = FacebookReelsConfig.isSupportedFacebookPackage(effectivePkg) ||
-                effectivePkg.contains("facebook", ignoreCase = true)
-        val isSupportedDumpPkg = if (facebookOnly) {
-            isFacebookPkg
-        } else {
-            effectivePkg.contains("instagram", ignoreCase = true) ||
-                effectivePkg.contains("youtube", ignoreCase = true) ||
+    private suspend fun captureCountdownDumpIfSupportedApp(reason: String, facebookOnly: Boolean = false) {
+        withContext(detectDispatcher) {
+            val topWindow = getTopApplicationWindow()
+            val rootPkg = topWindow?.packageName ?: ""
+            val effectivePkg = rootPkg.ifEmpty { _currentApp.value }
+            val isFacebookPkg = FacebookReelsConfig.isSupportedFacebookPackage(effectivePkg) ||
+                    effectivePkg.contains("facebook", ignoreCase = true)
+            val isSupportedDumpPkg = if (facebookOnly) {
                 isFacebookPkg
-        }
-
-        if (topWindow != null && isSupportedDumpPkg) {
-            try {
-                dumpAccessibilityTree(topWindow.root, reason)
-            } finally {
-                safeRecycle(topWindow.root)
+            } else {
+                effectivePkg.contains("instagram", ignoreCase = true) ||
+                    effectivePkg.contains("youtube", ignoreCase = true) ||
+                    isFacebookPkg
             }
-        } else {
-            safeRecycle(topWindow?.root)
-            val expectedLabel = if (facebookOnly) "Facebook" else "Instagram, YouTube, or Facebook"
-            Log.d(
-                TAG_TREE_DUMP,
-                "Countdown dump skipped ($reason): current package is not $expectedLabel (rootPkg=$rootPkg, currentApp=${_currentApp.value})"
-            )
+
+            if (topWindow != null && isSupportedDumpPkg) {
+                try {
+                    dumpAccessibilityTree(topWindow.root, reason)
+                } finally {
+                    safeRecycle(topWindow.root)
+                }
+            } else {
+                safeRecycle(topWindow?.root)
+                val expectedLabel = if (facebookOnly) "Facebook" else "Instagram, YouTube, or Facebook"
+                Log.d(
+                    TAG_TREE_DUMP,
+                    "Countdown dump skipped ($reason): current package is not $expectedLabel (rootPkg=$rootPkg, currentApp=${_currentApp.value})"
+                )
+            }
         }
     }
 
@@ -888,6 +876,12 @@ class ScrollAccessibilityService : AccessibilityService() {
         return snapshot
     }
 
+    private data class IgBfsQueueNode(
+        val node: AccessibilityNodeInfo,
+        val depth: Int,
+        val isRoot: Boolean
+    )
+
     private fun evaluateInstagramReelsLayout(
         root: AccessibilityNodeInfo,
         screenW: Int,
@@ -900,7 +894,124 @@ class ScrollAccessibilityService : AccessibilityService() {
                 hasRightActionColumn = false,
                 isTransitioning = false,
                 identity = ReelIdentity("", ""),
+                nodesVisited = 0,
                 debugReason = "invalid screen dimensions"
+            )
+        }
+
+        val nodesVisitedCount = IntArray(1)
+        val hasVisibleClipsPager = BooleanArray(1)
+        val bestPagerArea = FloatArray(1)
+        val bestPagerWFrac = FloatArray(1)
+        val bestPagerHFrac = FloatArray(1)
+        val hasCommentThreadEditText = BooleanArray(1)
+        val hasVisibleEditText = BooleanArray(1)
+
+        // ID-first fast reject: query clips_viewer_view_pager before walking the tree.
+        val pagerNodes = try {
+            root.findAccessibilityNodeInfosByViewId(InstagramReelsConfig.REELS_PAGER_ID)
+        } catch (_: Exception) {
+            null
+        }
+        try {
+            if (!pagerNodes.isNullOrEmpty()) {
+                val rect = Rect()
+                for (pagerNode in pagerNodes) {
+                    nodesVisitedCount[0]++
+                    val visible = try { pagerNode.isVisibleToUser } catch (_: Exception) { false }
+                    if (!visible) continue
+                    pagerNode.getBoundsInScreen(rect)
+                    if (rect.width() > 0 && rect.height() > 0 &&
+                        rect.right > 0 && rect.bottom > 0 &&
+                        rect.left < screenW && rect.top < screenH
+                    ) {
+                        hasVisibleClipsPager[0] = true
+                        val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
+                        val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
+                        val area = clippedWFrac * clippedHFrac
+                        if (area > bestPagerArea[0]) {
+                            bestPagerArea[0] = area
+                            bestPagerWFrac[0] = clippedWFrac
+                            bestPagerHFrac[0] = clippedHFrac
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (pagerNodes != null) {
+                for (pagerNode in pagerNodes) {
+                    safeRecycle(pagerNode)
+                }
+            }
+        }
+
+        if (!hasVisibleClipsPager[0]) {
+            return ReelsLayoutSnapshot(
+                isReelsLayout = false,
+                hasBottomLeftCreator = false,
+                hasRightActionColumn = false,
+                hasVisibleEditText = false,
+                hasExcludedScreenId = false,
+                hasVisibleClipsPager = false,
+                clipsPagerWidthFrac = 0f,
+                clipsPagerHeightFrac = 0f,
+                hasFullScreenClipsPager = false,
+                hasCommentThreadEditText = false,
+                selectedNonReelsTab = "",
+                isTransitioning = false,
+                identity = ReelIdentity("", ""),
+                nodesVisited = nodesVisitedCount[0],
+                debugReason = "missing clips_viewer_view_pager"
+            )
+        }
+
+        // Fast ID check for comment thread EditText
+        val commentEditNodes = try {
+            root.findAccessibilityNodeInfosByViewId(InstagramReelsConfig.COMMENT_THREAD_EDITTEXT_ID)
+        } catch (_: Exception) {
+            null
+        }
+        try {
+            if (!commentEditNodes.isNullOrEmpty()) {
+                hasCommentThreadEditText[0] = true
+                for (n in commentEditNodes) {
+                    nodesVisitedCount[0]++
+                    val visible = try { n.isVisibleToUser } catch (_: Exception) { false }
+                    if (visible) {
+                        hasVisibleEditText[0] = true
+                        break
+                    }
+                }
+            }
+        } finally {
+            if (commentEditNodes != null) {
+                for (n in commentEditNodes) {
+                    safeRecycle(n)
+                }
+            }
+        }
+
+        val hasFullScreenClipsPager =
+            bestPagerWFrac[0] >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
+                bestPagerHFrac[0] >= OverlayPlayerConfig.MIN_PLAYER_HEIGHT_FRAC
+
+        if (InstagramReelsConfig.EXCLUDE_IF_EDIT_TEXT_VISIBLE && hasVisibleEditText[0]) {
+            return ReelsLayoutSnapshot(
+                isReelsLayout = false,
+                hasBottomLeftCreator = false,
+                hasRightActionColumn = false,
+                hasVisibleEditText = true,
+                hasExcludedScreenId = false,
+                hasVisibleClipsPager = true,
+                clipsPagerWidthFrac = bestPagerWFrac[0],
+                clipsPagerHeightFrac = bestPagerHFrac[0],
+                hasFullScreenClipsPager = hasFullScreenClipsPager,
+                hasCommentThreadEditText = hasCommentThreadEditText[0],
+                selectedNonReelsTab = "",
+                isTransitioning = false,
+                identity = ReelIdentity("", ""),
+                nodesVisited = nodesVisitedCount[0],
+                debugReason = "visible EditText (comments/search/DM/share sheet)"
             )
         }
 
@@ -913,16 +1024,10 @@ class ScrollAccessibilityService : AccessibilityService() {
         val exactLikeFound = BooleanArray(1)
         val exactCommentFound = BooleanArray(1)
         val exactShareFound = BooleanArray(1)
-        val hasVisibleEditText = BooleanArray(1)
         val hasExcludedId = BooleanArray(1)
-        val hasVisibleClipsPager = BooleanArray(1)
-        val bestPagerArea = FloatArray(1)
-        val bestPagerWFrac = FloatArray(1)
-        val bestPagerHFrac = FloatArray(1)
-        val hasCommentThreadEditText = BooleanArray(1)
 
-        collectLayoutCandidates(
-            node = root,
+        collectLayoutCandidatesBoundedBfs(
+            root = root,
             screenW = screenW,
             screenH = screenH,
             profileCandidates = profileCandidates,
@@ -939,10 +1044,11 @@ class ScrollAccessibilityService : AccessibilityService() {
             bestPagerArea = bestPagerArea,
             bestPagerWFrac = bestPagerWFrac,
             bestPagerHFrac = bestPagerHFrac,
-            hasCommentThreadEditText = hasCommentThreadEditText
+            hasCommentThreadEditText = hasCommentThreadEditText,
+            nodesVisitedCount = nodesVisitedCount
         )
 
-        val hasFullScreenClipsPager =
+        val finalFullScreenClipsPager =
             hasVisibleClipsPager[0] &&
                 bestPagerWFrac[0] >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
                 bestPagerHFrac[0] >= OverlayPlayerConfig.MIN_PLAYER_HEIGHT_FRAC
@@ -958,11 +1064,12 @@ class ScrollAccessibilityService : AccessibilityService() {
                 hasVisibleClipsPager = hasVisibleClipsPager[0],
                 clipsPagerWidthFrac = bestPagerWFrac[0],
                 clipsPagerHeightFrac = bestPagerHFrac[0],
-                hasFullScreenClipsPager = hasFullScreenClipsPager,
+                hasFullScreenClipsPager = finalFullScreenClipsPager,
                 hasCommentThreadEditText = hasCommentThreadEditText[0],
                 selectedNonReelsTab = selectedNonReelsTab,
                 isTransitioning = false,
                 identity = ReelIdentity("", ""),
+                nodesVisited = nodesVisitedCount[0],
                 debugReason = "excluded screen viewId visible"
             )
         }
@@ -977,11 +1084,12 @@ class ScrollAccessibilityService : AccessibilityService() {
                 hasVisibleClipsPager = hasVisibleClipsPager[0],
                 clipsPagerWidthFrac = bestPagerWFrac[0],
                 clipsPagerHeightFrac = bestPagerHFrac[0],
-                hasFullScreenClipsPager = hasFullScreenClipsPager,
+                hasFullScreenClipsPager = finalFullScreenClipsPager,
                 hasCommentThreadEditText = hasCommentThreadEditText[0],
                 selectedNonReelsTab = selectedNonReelsTab,
                 isTransitioning = false,
                 identity = ReelIdentity("", ""),
+                nodesVisited = nodesVisitedCount[0],
                 debugReason = "visible EditText (comments/search/DM/share sheet)"
             )
         }
@@ -1046,7 +1154,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             hasCommentThreadEditText[0] -> "comment input visible"
             selectedNonReelsTab.isNotEmpty() -> "non-Reels tab '$selectedNonReelsTab' selected"
             !hasVisibleClipsPager[0] -> "missing clips_viewer_view_pager"
-            !hasFullScreenClipsPager -> "clips_viewer_view_pager too small (${wPct}%x${hPct}%)"
+            !finalFullScreenClipsPager -> "clips_viewer_view_pager too small (${wPct}%x${hPct}%)"
             isTransitioning -> "transitioning (${distinctUsernames.size} usernames visible)"
             else -> "Reels layout matched"
         }
@@ -1060,11 +1168,12 @@ class ScrollAccessibilityService : AccessibilityService() {
             hasVisibleClipsPager = hasVisibleClipsPager[0],
             clipsPagerWidthFrac = bestPagerWFrac[0],
             clipsPagerHeightFrac = bestPagerHFrac[0],
-            hasFullScreenClipsPager = hasFullScreenClipsPager,
+            hasFullScreenClipsPager = finalFullScreenClipsPager,
             hasCommentThreadEditText = hasCommentThreadEditText[0],
             selectedNonReelsTab = selectedNonReelsTab,
             isTransitioning = isTransitioning,
             identity = identity,
+            nodesVisited = nodesVisitedCount[0],
             debugReason = reason
         )
     }
@@ -1107,8 +1216,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         return ""
     }
 
-    private fun collectLayoutCandidates(
-        node: AccessibilityNodeInfo,
+    private fun collectLayoutCandidatesBoundedBfs(
+        root: AccessibilityNodeInfo,
         screenW: Int,
         screenH: Int,
         profileCandidates: MutableList<NodeCandidate>,
@@ -1125,243 +1234,262 @@ class ScrollAccessibilityService : AccessibilityService() {
         bestPagerArea: FloatArray,
         bestPagerWFrac: FloatArray,
         bestPagerHFrac: FloatArray,
-        hasCommentThreadEditText: BooleanArray
+        hasCommentThreadEditText: BooleanArray,
+        nodesVisitedCount: IntArray
     ) {
-        if (hasExcludedId[0]) return
+        val queue = ArrayDeque<IgBfsQueueNode>()
+        queue.addLast(IgBfsQueueNode(node = root, depth = 0, isRoot = true))
 
         try {
-            val isVisible = try { node.isVisibleToUser } catch (_: Exception) { false }
-            val cls = try { node.className?.toString() ?: "" } catch (_: Exception) { "" }
-            val viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" }
+            while (queue.isNotEmpty() && nodesVisitedCount[0] < OverlayPlayerConfig.NODE_BUDGET) {
+                val item = queue.removeFirst()
+                val node = item.node
+                try {
+                    nodesVisitedCount[0]++
 
-            if (viewId == InstagramReelsConfig.COMMENT_THREAD_EDITTEXT_ID) {
-                hasCommentThreadEditText[0] = true
-            }
+                    val isVisible = try { node.isVisibleToUser } catch (_: Exception) { false }
+                    val cls = try { node.className?.toString() ?: "" } catch (_: Exception) { "" }
+                    val viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" }
 
-            if (isVisible) {
-                if (viewId.isNotEmpty() && viewId in InstagramReelsConfig.EXCLUDED_SCREEN_VIEW_IDS) {
-                    hasExcludedId[0] = true
-                    return
-                }
-                if (cls.contains("EditText", ignoreCase = true)) {
-                    hasVisibleEditText[0] = true
-                    return
-                }
-
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                val w = rect.width()
-                val h = rect.height()
-
-                if (w > 0 && h > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH) {
-                    if (viewId == InstagramReelsConfig.REELS_PAGER_ID) {
-                        hasVisibleClipsPager[0] = true
-                        val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
-                        val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
-                        val area = clippedWFrac * clippedHFrac
-                        if (area > bestPagerArea[0]) {
-                            bestPagerArea[0] = area
-                            bestPagerWFrac[0] = clippedWFrac
-                            bestPagerHFrac[0] = clippedHFrac
-                        }
-                    }
-                    val leftFrac = rect.left.toFloat() / screenW
-                    val topFrac = rect.top.toFloat() / screenH
-                    val rightFrac = rect.right.toFloat() / screenW
-                    val bottomFrac = rect.bottom.toFloat() / screenH
-                    val widthFrac = w.toFloat() / screenW
-                    val heightFrac = h.toFloat() / screenH
-                    val centerXFrac = (leftFrac + rightFrac) * 0.5f
-                    val centerYFrac = (topFrac + bottomFrac) * 0.5f
-                    val clickable = try { node.isClickable } catch (_: Exception) { false }
-                    val selected = try { node.isSelected } catch (_: Exception) { false }
-                    val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
-                    val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
-                    val tol = InstagramReelsConfig.POSITION_TOLERANCE
-
-                    val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
-                        rect.right <= screenW && rect.bottom <= screenH
-                    if (completelyOnScreen && topFrac >= InstagramReelsConfig.BOTTOM_BAR_MIN_TOP_FRAC) {
-                        val navLabel = desc.ifEmpty { text }
-                        if ((clickable || selected) && navLabel.isNotEmpty()) {
-                            bottomTabCandidates.add(
-                                IgNavTabCandidate(
-                                    leftFrac = leftFrac,
-                                    centerYFrac = centerYFrac,
-                                    isSelected = selected,
-                                    label = navLabel
-                                )
-                            )
-                        }
+                    if (viewId == InstagramReelsConfig.COMMENT_THREAD_EDITTEXT_ID) {
+                        hasCommentThreadEditText[0] = true
                     }
 
-                    val candidate = NodeCandidate(
-                        rect = rect,
-                        leftFrac = leftFrac,
-                        topFrac = topFrac,
-                        rightFrac = rightFrac,
-                        bottomFrac = bottomFrac,
-                        centerXFrac = centerXFrac,
-                        centerYFrac = centerYFrac,
-                        widthFrac = widthFrac,
-                        heightFrac = heightFrac,
-                        viewId = viewId,
-                        className = cls,
-                        text = text
-                    )
-
-                    // 1. Profile icon candidate (bottom-left)
-                    val inProfileZone = leftFrac >= (InstagramReelsConfig.PROFILE_ICON_MIN_X - tol) &&
-                            rightFrac <= (InstagramReelsConfig.PROFILE_ICON_MAX_X + tol) &&
-                            topFrac >= (InstagramReelsConfig.PROFILE_ICON_MIN_Y - tol) &&
-                            bottomFrac <= (InstagramReelsConfig.PROFILE_ICON_MAX_Y + tol) &&
-                            widthFrac <= InstagramReelsConfig.PROFILE_ICON_MAX_WIDTH_FRAC &&
-                            heightFrac <= InstagramReelsConfig.PROFILE_ICON_MAX_HEIGHT_FRAC
-
-                    if (inProfileZone) {
-                        val matchedProfile = if (InstagramReelsConfig.PROFILE_ICON_VIEW_ID.isNotEmpty()) {
-                            viewId == InstagramReelsConfig.PROFILE_ICON_VIEW_ID
-                        } else {
-                            text.isEmpty() && (clickable ||
-                                    cls.contains("ImageView", ignoreCase = true) ||
-                                    cls.contains("ImageButton", ignoreCase = true))
+                    if (isVisible) {
+                        if (viewId.isNotEmpty() && viewId in InstagramReelsConfig.EXCLUDED_SCREEN_VIEW_IDS) {
+                            hasExcludedId[0] = true
+                            break
                         }
-                        if (matchedProfile) {
-                            profileCandidates.add(candidate)
-                        }
-                    }
-
-                    // 2. Username candidate (bottom-left)
-                    // Real Instagram username is a Button (not TextView). When USERNAME_VIEW_ID is set,
-                    // match strictly by viewIdResourceName and ignore text/class heuristics.
-                    val inUsernameZone = leftFrac >= (InstagramReelsConfig.USERNAME_MIN_X - tol) &&
-                            rightFrac <= (InstagramReelsConfig.USERNAME_MAX_X + tol) &&
-                            topFrac >= (InstagramReelsConfig.USERNAME_MIN_Y - tol) &&
-                            bottomFrac <= (InstagramReelsConfig.USERNAME_MAX_Y + tol)
-
-                    if (inUsernameZone) {
-                        val resolvedUserText = text.ifEmpty { desc }
-                        if (InstagramReelsConfig.USERNAME_VIEW_ID.isNotEmpty()) {
-                            if (viewId == InstagramReelsConfig.USERNAME_VIEW_ID && resolvedUserText.isNotEmpty()) {
-                                usernameCandidates.add(candidate.copy(text = resolvedUserText))
+                        if (cls.contains("EditText", ignoreCase = true)) {
+                            hasVisibleEditText[0] = true
+                            if (InstagramReelsConfig.EXCLUDE_IF_EDIT_TEXT_VISIBLE) {
+                                break
                             }
-                        } else if (resolvedUserText.isNotEmpty() && isLikelyUsernameText(resolvedUserText)) {
-                            usernameCandidates.add(candidate.copy(text = resolvedUserText))
                         }
-                    }
 
-                    // 3. Caption candidate (bottom-left)
-                    // clips_caption_component itself has no text; caption lives in a descendant ViewGroup's
-                    // contentDescription (or text). When CAPTION_VIEW_ID is set, match strictly by viewId.
-                    val inCaptionZone = leftFrac >= (InstagramReelsConfig.CAPTION_MIN_X - tol) &&
-                            rightFrac <= (InstagramReelsConfig.CAPTION_MAX_X + tol) &&
-                            topFrac >= (InstagramReelsConfig.CAPTION_MIN_Y - tol) &&
-                            bottomFrac <= (InstagramReelsConfig.CAPTION_MAX_Y + tol)
+                        val rect = Rect()
+                        node.getBoundsInScreen(rect)
+                        val w = rect.width()
+                        val h = rect.height()
 
-                    if (inCaptionZone) {
-                        if (InstagramReelsConfig.CAPTION_VIEW_ID.isNotEmpty()) {
-                            if (viewId == InstagramReelsConfig.CAPTION_VIEW_ID) {
-                                val captionText = text.ifEmpty {
-                                    desc.ifEmpty { extractFirstDescendantTextOrDesc(node) }
+                        if (w > 0 && h > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH) {
+                            if (viewId == InstagramReelsConfig.REELS_PAGER_ID) {
+                                hasVisibleClipsPager[0] = true
+                                val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
+                                val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
+                                val area = clippedWFrac * clippedHFrac
+                                if (area > bestPagerArea[0]) {
+                                    bestPagerArea[0] = area
+                                    bestPagerWFrac[0] = clippedWFrac
+                                    bestPagerHFrac[0] = clippedHFrac
                                 }
-                                captionCandidates.add(candidate.copy(text = captionText))
                             }
-                        } else {
-                            val resolvedCaption = text.ifEmpty { desc }
-                            if (resolvedCaption.isNotEmpty() && !isMetricOrButtonText(resolvedCaption)) {
-                                captionCandidates.add(candidate.copy(text = resolvedCaption))
+                            val leftFrac = rect.left.toFloat() / screenW
+                            val topFrac = rect.top.toFloat() / screenH
+                            val rightFrac = rect.right.toFloat() / screenW
+                            val bottomFrac = rect.bottom.toFloat() / screenH
+                            val widthFrac = w.toFloat() / screenW
+                            val heightFrac = h.toFloat() / screenH
+                            val centerXFrac = (leftFrac + rightFrac) * 0.5f
+                            val centerYFrac = (topFrac + bottomFrac) * 0.5f
+                            val clickable = try { node.isClickable } catch (_: Exception) { false }
+                            val selected = try { node.isSelected } catch (_: Exception) { false }
+                            val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                            val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                            val tol = InstagramReelsConfig.POSITION_TOLERANCE
+
+                            val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
+                                rect.right <= screenW && rect.bottom <= screenH
+                            if (completelyOnScreen && topFrac >= InstagramReelsConfig.BOTTOM_BAR_MIN_TOP_FRAC) {
+                                val navLabel = desc.ifEmpty { text }
+                                if ((clickable || selected) && navLabel.isNotEmpty()) {
+                                    bottomTabCandidates.add(
+                                        IgNavTabCandidate(
+                                            leftFrac = leftFrac,
+                                            centerYFrac = centerYFrac,
+                                            isSelected = selected,
+                                            label = navLabel
+                                        )
+                                    )
+                                }
+                            }
+
+                            val candidate = NodeCandidate(
+                                rect = rect,
+                                leftFrac = leftFrac,
+                                topFrac = topFrac,
+                                rightFrac = rightFrac,
+                                bottomFrac = bottomFrac,
+                                centerXFrac = centerXFrac,
+                                centerYFrac = centerYFrac,
+                                widthFrac = widthFrac,
+                                heightFrac = heightFrac,
+                                viewId = viewId,
+                                className = cls,
+                                text = text
+                            )
+
+                            val inProfileZone = leftFrac >= (InstagramReelsConfig.PROFILE_ICON_MIN_X - tol) &&
+                                    rightFrac <= (InstagramReelsConfig.PROFILE_ICON_MAX_X + tol) &&
+                                    topFrac >= (InstagramReelsConfig.PROFILE_ICON_MIN_Y - tol) &&
+                                    bottomFrac <= (InstagramReelsConfig.PROFILE_ICON_MAX_Y + tol) &&
+                                    widthFrac <= InstagramReelsConfig.PROFILE_ICON_MAX_WIDTH_FRAC &&
+                                    heightFrac <= InstagramReelsConfig.PROFILE_ICON_MAX_HEIGHT_FRAC
+
+                            if (inProfileZone) {
+                                val matchedProfile = if (InstagramReelsConfig.PROFILE_ICON_VIEW_ID.isNotEmpty()) {
+                                    viewId == InstagramReelsConfig.PROFILE_ICON_VIEW_ID
+                                } else {
+                                    text.isEmpty() && (clickable ||
+                                            cls.contains("ImageView", ignoreCase = true) ||
+                                            cls.contains("ImageButton", ignoreCase = true))
+                                }
+                                if (matchedProfile) {
+                                    profileCandidates.add(candidate)
+                                }
+                            }
+
+                            val inUsernameZone = leftFrac >= (InstagramReelsConfig.USERNAME_MIN_X - tol) &&
+                                    rightFrac <= (InstagramReelsConfig.USERNAME_MAX_X + tol) &&
+                                    topFrac >= (InstagramReelsConfig.USERNAME_MIN_Y - tol) &&
+                                    bottomFrac <= (InstagramReelsConfig.USERNAME_MAX_Y + tol)
+
+                            if (inUsernameZone) {
+                                val resolvedUserText = text.ifEmpty { desc }
+                                if (InstagramReelsConfig.USERNAME_VIEW_ID.isNotEmpty()) {
+                                    if (viewId == InstagramReelsConfig.USERNAME_VIEW_ID && resolvedUserText.isNotEmpty()) {
+                                        usernameCandidates.add(candidate.copy(text = resolvedUserText))
+                                    }
+                                } else if (resolvedUserText.isNotEmpty() && isLikelyUsernameText(resolvedUserText)) {
+                                    usernameCandidates.add(candidate.copy(text = resolvedUserText))
+                                }
+                            }
+
+                            val inCaptionZone = leftFrac >= (InstagramReelsConfig.CAPTION_MIN_X - tol) &&
+                                    rightFrac <= (InstagramReelsConfig.CAPTION_MAX_X + tol) &&
+                                    topFrac >= (InstagramReelsConfig.CAPTION_MIN_Y - tol) &&
+                                    bottomFrac <= (InstagramReelsConfig.CAPTION_MAX_Y + tol)
+
+                            if (inCaptionZone) {
+                                if (InstagramReelsConfig.CAPTION_VIEW_ID.isNotEmpty()) {
+                                    if (viewId == InstagramReelsConfig.CAPTION_VIEW_ID) {
+                                        val captionText = text.ifEmpty {
+                                            desc.ifEmpty { extractFirstDescendantTextOrDesc(node) }
+                                        }
+                                        captionCandidates.add(candidate.copy(text = captionText))
+                                    }
+                                } else {
+                                    val resolvedCaption = text.ifEmpty { desc }
+                                    if (resolvedCaption.isNotEmpty() && !isMetricOrButtonText(resolvedCaption)) {
+                                        captionCandidates.add(candidate.copy(text = resolvedCaption))
+                                    }
+                                }
+                            }
+
+                            val inRightColumnZone = leftFrac >= (InstagramReelsConfig.RIGHT_COL_MIN_X - tol) &&
+                                    rightFrac <= (InstagramReelsConfig.RIGHT_COL_MAX_X + tol) &&
+                                    topFrac >= (InstagramReelsConfig.RIGHT_COL_MIN_Y - tol) &&
+                                    bottomFrac <= (InstagramReelsConfig.RIGHT_COL_MAX_Y + tol) &&
+                                    widthFrac <= InstagramReelsConfig.RIGHT_COL_MAX_BTN_WIDTH_FRAC
+
+                            if (inRightColumnZone) {
+                                if (InstagramReelsConfig.LIKE_BUTTON_VIEW_ID.isNotEmpty() &&
+                                    viewId == InstagramReelsConfig.LIKE_BUTTON_VIEW_ID
+                                ) {
+                                    exactLikeFound[0] = true
+                                }
+                                if (InstagramReelsConfig.COMMENT_BUTTON_VIEW_ID.isNotEmpty() &&
+                                    viewId == InstagramReelsConfig.COMMENT_BUTTON_VIEW_ID
+                                ) {
+                                    exactCommentFound[0] = true
+                                }
+                                if (InstagramReelsConfig.SHARE_BUTTON_VIEW_ID.isNotEmpty() &&
+                                    viewId == InstagramReelsConfig.SHARE_BUTTON_VIEW_ID
+                                ) {
+                                    exactShareFound[0] = true
+                                }
+
+                                val isActionControl = clickable ||
+                                        cls.contains("ImageView", ignoreCase = true) ||
+                                        cls.contains("ImageButton", ignoreCase = true) ||
+                                        cls.contains("Button", ignoreCase = true)
+                                if (isActionControl) {
+                                    rightColumnCandidates.add(candidate)
+                                }
                             }
                         }
                     }
 
-                    // 4. Right-side action column candidates (Like / Comment / Share)
-                    val inRightColumnZone = leftFrac >= (InstagramReelsConfig.RIGHT_COL_MIN_X - tol) &&
-                            rightFrac <= (InstagramReelsConfig.RIGHT_COL_MAX_X + tol) &&
-                            topFrac >= (InstagramReelsConfig.RIGHT_COL_MIN_Y - tol) &&
-                            bottomFrac <= (InstagramReelsConfig.RIGHT_COL_MAX_Y + tol) &&
-                            widthFrac <= InstagramReelsConfig.RIGHT_COL_MAX_BTN_WIDTH_FRAC
-
-                    if (inRightColumnZone) {
-                        if (InstagramReelsConfig.LIKE_BUTTON_VIEW_ID.isNotEmpty() &&
-                            viewId == InstagramReelsConfig.LIKE_BUTTON_VIEW_ID
-                        ) {
-                            exactLikeFound[0] = true
+                    if (item.depth < OverlayPlayerConfig.MAX_DEPTH) {
+                        val childCount = try { node.childCount } catch (_: Exception) { 0 }
+                        for (i in 0 until childCount) {
+                            if (nodesVisitedCount[0] + queue.size >= OverlayPlayerConfig.NODE_BUDGET) break
+                            val child = try { node.getChild(i) } catch (_: Exception) { null }
+                            if (child != null) {
+                                queue.addLast(IgBfsQueueNode(node = child, depth = item.depth + 1, isRoot = false))
+                            }
                         }
-                        if (InstagramReelsConfig.COMMENT_BUTTON_VIEW_ID.isNotEmpty() &&
-                            viewId == InstagramReelsConfig.COMMENT_BUTTON_VIEW_ID
-                        ) {
-                            exactCommentFound[0] = true
-                        }
-                        if (InstagramReelsConfig.SHARE_BUTTON_VIEW_ID.isNotEmpty() &&
-                            viewId == InstagramReelsConfig.SHARE_BUTTON_VIEW_ID
-                        ) {
-                            exactShareFound[0] = true
-                        }
-
-                        val isActionControl = clickable ||
-                                cls.contains("ImageView", ignoreCase = true) ||
-                                cls.contains("ImageButton", ignoreCase = true) ||
-                                cls.contains("Button", ignoreCase = true)
-                        if (isActionControl) {
-                            rightColumnCandidates.add(candidate)
-                        }
+                    }
+                } catch (_: Exception) {
+                    // Ignore individual node exceptions to continue traversal safely
+                } finally {
+                    if (!item.isRoot) {
+                        safeRecycle(node)
                     }
                 }
             }
-
-            val childCount = try { node.childCount } catch (_: Exception) { 0 }
-            for (i in 0 until childCount) {
-                if (hasExcludedId[0]) return
-                val child = try { node.getChild(i) } catch (_: Exception) { null }
-                if (child != null) {
-                    try {
-                        collectLayoutCandidates(
-                            node = child,
-                            screenW = screenW,
-                            screenH = screenH,
-                            profileCandidates = profileCandidates,
-                            usernameCandidates = usernameCandidates,
-                            captionCandidates = captionCandidates,
-                            rightColumnCandidates = rightColumnCandidates,
-                            bottomTabCandidates = bottomTabCandidates,
-                            exactLikeFound = exactLikeFound,
-                            exactCommentFound = exactCommentFound,
-                            exactShareFound = exactShareFound,
-                            hasVisibleEditText = hasVisibleEditText,
-                            hasExcludedId = hasExcludedId,
-                            hasVisibleClipsPager = hasVisibleClipsPager,
-                            bestPagerArea = bestPagerArea,
-                            bestPagerWFrac = bestPagerWFrac,
-                            bestPagerHFrac = bestPagerHFrac,
-                            hasCommentThreadEditText = hasCommentThreadEditText
-                        )
-                    } finally {
-                        safeRecycle(child)
-                    }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (!leftover.isRoot) {
+                    safeRecycle(leftover.node)
                 }
             }
-        } catch (_: Exception) {
-            // Ignore individual node exceptions to continue traversal safely
         }
     }
 
     /**
-     * Traverses descendants of clips_caption_component depth-first and returns the first non-empty
+     * Bounded BFS over descendants of clips_caption_component returning the first non-empty
      * text or contentDescription found.
      */
-    private fun extractFirstDescendantTextOrDesc(node: AccessibilityNodeInfo): String {
-        val childCount = try { node.childCount } catch (_: Exception) { 0 }
-        for (i in 0 until childCount) {
-            val child = try { node.getChild(i) } catch (_: Exception) { null } ?: continue
-            try {
-                val childText = try { child.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
-                if (childText.isNotEmpty()) return childText
-                val childDesc = try { child.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
-                if (childDesc.isNotEmpty()) return childDesc
-                val nested = extractFirstDescendantTextOrDesc(child)
-                if (nested.isNotEmpty()) return nested
-            } finally {
-                safeRecycle(child)
+    private fun extractFirstDescendantTextOrDesc(rootNode: AccessibilityNodeInfo): String {
+        val queue = ArrayDeque<IgBfsQueueNode>()
+        queue.addLast(IgBfsQueueNode(node = rootNode, depth = 0, isRoot = true))
+        var visited = 0
+        try {
+            while (queue.isNotEmpty() && visited < 24) {
+                val item = queue.removeFirst()
+                val n = item.node
+                try {
+                    visited++
+                    if (!item.isRoot) {
+                        val childText = try { n.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                        if (childText.isNotEmpty()) return childText
+                        val childDesc = try { n.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                        if (childDesc.isNotEmpty()) return childDesc
+                    }
+                    if (item.depth < 4) {
+                        val childCount = try { n.childCount } catch (_: Exception) { 0 }
+                        for (i in 0 until childCount) {
+                            if (visited + queue.size >= 24) break
+                            val child = try { n.getChild(i) } catch (_: Exception) { null }
+                            if (child != null) {
+                                queue.addLast(IgBfsQueueNode(node = child, depth = item.depth + 1, isRoot = false))
+                            }
+                        }
+                    }
+                } finally {
+                    if (!item.isRoot) {
+                        safeRecycle(n)
+                    }
+                }
+            }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (!leftover.isRoot) {
+                    safeRecycle(leftover.node)
+                }
             }
         }
         return ""
@@ -1481,30 +1609,17 @@ class ScrollAccessibilityService : AccessibilityService() {
     // STEP 2B, 2C, 2D, 2E: REELS STATE MACHINE & COUNTING ENGINE
     // =========================================================================
 
-    private fun logScrollEventSkippedNullRoot(event: AccessibilityEvent) {
-        val eventClass = event.className?.toString() ?: "null"
-        val source = try { event.source } catch (_: Exception) { null }
-        val sourceViewId = try { source?.viewIdResourceName ?: "" } catch (_: Exception) { "" }
-        safeRecycle(source)
-        val deltaY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) event.scrollDeltaY else -1
-        logReelCount(
-            "scroll: class=$eventClass | sourceId=${sourceViewId.ifEmpty { "null" }} | scrollDeltaY=$deltaY | reelsState=$reelsState | accepted=false (null rootInActiveWindow)"
-        )
-    }
-
-    private fun handleInstagramScrollEvent(event: AccessibilityEvent, snapshot: ReelsLayoutSnapshot) {
-        val eventClass = event.className?.toString() ?: "null"
-        val source = try { event.source } catch (_: Exception) { null }
-        val sourceViewId = try { source?.viewIdResourceName ?: "" } catch (_: Exception) { "" }
-        safeRecycle(source)
-        val deltaY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) event.scrollDeltaY else -1
+    private fun handleInstagramScrollEvent(scroll: ScrollEventData, snapshot: ReelsLayoutSnapshot) {
+        val eventClass = scroll.eventClass.ifEmpty { "null" }
+        val sourceViewId = scroll.sourceViewId
+        val deltaY = scroll.scrollDeltaY
 
         val rejectReason: String? = when {
             snapshot.hasExcludedScreenId -> "excluded screen visible (comments/home feed)"
             InstagramReelsConfig.EXCLUDE_IF_EDIT_TEXT_VISIBLE && snapshot.hasVisibleEditText ->
                 "EditText visible (input sheet)"
             !isRealScrollContainer(eventClass, sourceViewId) -> "not Reels pager/scroll container"
-            !isVerticalScroll(event) -> "non-vertical scroll"
+            !isVerticalScroll(scroll) -> "non-vertical scroll"
             reelsState != ReelsState.ACTIVE -> "reelsState is INACTIVE"
             else -> null
         }
@@ -1517,7 +1632,7 @@ class ScrollAccessibilityService : AccessibilityService() {
 
         if (!accepted) return
 
-        val now = System.currentTimeMillis()
+        val now = scroll.timestampMs
         // Valid vertical scroll detected inside active Reels (no touch-interaction events required)
         lastFingerSwipeScrollTimeMs = now
         hasUnconsumedFingerSwipe = true
@@ -1530,15 +1645,15 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun isVerticalScroll(event: AccessibilityEvent): Boolean {
-        val scrollX = event.scrollX
-        val scrollY = event.scrollY
-        val fromIdx = event.fromIndex
-        val toIdx = event.toIndex
+    private fun isVerticalScroll(scroll: ScrollEventData): Boolean {
+        val scrollX = scroll.scrollX
+        val scrollY = scroll.scrollY
+        val fromIdx = scroll.fromIndex
+        val toIdx = scroll.toIndex
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val dx = abs(event.scrollDeltaX)
-            val dy = abs(event.scrollDeltaY)
+            val dx = abs(scroll.scrollDeltaX)
+            val dy = abs(scroll.scrollDeltaY)
             if (dx > 0 || dy > 0) {
                 lastScrollEventX = scrollX
                 lastScrollEventY = scrollY
@@ -1584,25 +1699,19 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun processReelsStateMachine(snapshot: ReelsLayoutSnapshot, now: Long) {
         if (snapshot.isReelsLayout) {
-            // Layout is present -> cancel any pending INACTIVE transition
             reelsMissingSinceMs = null
-            pendingInactiveJob?.cancel()
-            pendingInactiveJob = null
 
             when (reelsState) {
                 ReelsState.INACTIVE -> {
                     val presentSince = reelsPresentSinceMs
                     if (presentSince == null) {
                         reelsPresentSinceMs = now
-                        scheduleActiveTransitionCheck()
                     } else if (now - presentSince >= InstagramReelsConfig.ACTIVE_DEBOUNCE_MS) {
-                        pendingActiveJob?.cancel()
-                        pendingActiveJob = null
                         transitionToActive(snapshot)
                     }
                 }
                 ReelsState.ACTIVE -> {
-                    handleActiveSnapshot(snapshot)
+                    handleActiveSnapshot(snapshot, now)
                 }
             }
         } else {
@@ -1611,78 +1720,16 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     private fun handleLayoutMissing(now: Long, reason: String) {
-        // Layout is missing -> cancel any pending ACTIVE transition and identity stability checks
         reelsPresentSinceMs = null
-        pendingActiveJob?.cancel()
-        pendingActiveJob = null
-        pendingIdentityJob?.cancel()
-        pendingIdentityJob = null
         pendingIdentityCandidate = null
+        pendingIdentitySinceMs = 0L
 
         if (reelsState == ReelsState.ACTIVE) {
             val missingSince = reelsMissingSinceMs
             if (missingSince == null) {
                 reelsMissingSinceMs = now
-                scheduleInactiveTransitionCheck(reason)
             } else if (now - missingSince >= InstagramReelsConfig.INACTIVE_DEBOUNCE_MS) {
-                pendingInactiveJob?.cancel()
-                pendingInactiveJob = null
                 transitionToInactive(reason)
-            }
-        }
-    }
-
-    private fun scheduleActiveTransitionCheck() {
-        pendingActiveJob?.cancel()
-        pendingActiveJob = serviceScope.launch {
-            delay(InstagramReelsConfig.ACTIVE_DEBOUNCE_MS)
-            val presentSince = reelsPresentSinceMs ?: return@launch
-            if (reelsState != ReelsState.INACTIVE) return@launch
-            if (System.currentTimeMillis() - presentSince < InstagramReelsConfig.ACTIVE_DEBOUNCE_MS) return@launch
-
-            val topWindow = getTopApplicationWindow() ?: return@launch
-            try {
-                if (!topWindow.packageName.contains("instagram", ignoreCase = true)) {
-                    return@launch
-                }
-                val (w, h) = getScreenDimensions()
-                val liveSnapshot = inspectInstagramReelsLayout(topWindow.root, w, h)
-                if (liveSnapshot.isReelsLayout) {
-                    transitionToActive(liveSnapshot)
-                } else {
-                    reelsPresentSinceMs = null
-                }
-            } finally {
-                safeRecycle(topWindow.root)
-            }
-        }
-    }
-
-    private fun scheduleInactiveTransitionCheck(reason: String) {
-        pendingInactiveJob?.cancel()
-        pendingInactiveJob = serviceScope.launch {
-            delay(InstagramReelsConfig.INACTIVE_DEBOUNCE_MS)
-            val missingSince = reelsMissingSinceMs ?: return@launch
-            if (reelsState != ReelsState.ACTIVE) return@launch
-            if (System.currentTimeMillis() - missingSince < InstagramReelsConfig.INACTIVE_DEBOUNCE_MS) return@launch
-
-            val topWindow = getTopApplicationWindow()
-            try {
-                if (topWindow == null ||
-                    !topWindow.packageName.contains("instagram", ignoreCase = true)
-                ) {
-                    transitionToInactive(reason)
-                    return@launch
-                }
-                val (w, h) = getScreenDimensions()
-                val liveSnapshot = inspectInstagramReelsLayout(topWindow.root, w, h)
-                if (!liveSnapshot.isReelsLayout) {
-                    transitionToInactive(liveSnapshot.debugReason)
-                } else {
-                    reelsMissingSinceMs = null
-                }
-            } finally {
-                safeRecycle(topWindow?.root)
             }
         }
     }
@@ -1718,9 +1765,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         reelsMissingSinceMs = null
         pendingInitialReelCount = false
         hasUnconsumedFingerSwipe = false
-        pendingIdentityJob?.cancel()
-        pendingIdentityJob = null
         pendingIdentityCandidate = null
+        pendingIdentitySinceMs = 0L
         updateInstaReelsActive(false)
         if (_overlayInstaReelsActive.value) {
             hideOverlayForPlatform(
@@ -1732,26 +1778,23 @@ class ScrollAccessibilityService : AccessibilityService() {
         logReelCount("state ACTIVE -> INACTIVE (reason=$reason; lastCountedIdentity preserved)")
     }
 
-    private fun handleActiveSnapshot(snapshot: ReelsLayoutSnapshot) {
+    private fun handleActiveSnapshot(snapshot: ReelsLayoutSnapshot, now: Long) {
         if (snapshot.isTransitioning) {
-            pendingIdentityJob?.cancel()
-            pendingIdentityJob = null
             pendingIdentityCandidate = null
+            pendingIdentitySinceMs = 0L
             logReelCount("skipped: swipe transition in progress (multiple creators visible)")
             return
         }
 
         val currentIdentity = snapshot.identity
         if (currentIdentity.isEmpty) {
-            // Never count an empty identity
             return
         }
 
         // If this identity matches the last counted reel, no new reel to count
         if (lastCountedReelIdentity != null && currentIdentity.normalizedKey() == lastCountedReelIdentity!!.normalizedKey()) {
-            pendingIdentityJob?.cancel()
-            pendingIdentityJob = null
             pendingIdentityCandidate = null
+            pendingIdentitySinceMs = 0L
             if (pendingInitialReelCount) {
                 pendingInitialReelCount = false
                 logReelCount("skipped: same identity (${currentIdentity.normalizedKey()})")
@@ -1761,57 +1804,22 @@ class ScrollAccessibilityService : AccessibilityService() {
 
         // Candidate identity differs from lastCountedReelIdentity:
         // Require it to stay stable for IDENTITY_STABILITY_MS (400ms) before counting.
-        if (pendingIdentityCandidate != currentIdentity || pendingIdentityJob?.isActive != true) {
+        if (pendingIdentityCandidate != currentIdentity || pendingIdentitySinceMs == 0L) {
             pendingIdentityCandidate = currentIdentity
-            scheduleIdentityStabilityCheck(currentIdentity)
+            pendingIdentitySinceMs = now
+            return
         }
-    }
 
-    private fun scheduleIdentityStabilityCheck(candidate: ReelIdentity) {
-        pendingIdentityJob?.cancel()
-        pendingIdentityJob = serviceScope.launch {
-            delay(InstagramReelsConfig.IDENTITY_STABILITY_MS)
-
-            if (reelsState != ReelsState.ACTIVE) return@launch
-            if (pendingIdentityCandidate != candidate) return@launch
-
-            val topWindow = getTopApplicationWindow() ?: return@launch
-            try {
-                if (!topWindow.packageName.contains("instagram", ignoreCase = true)) {
-                    return@launch
-                }
-                val (w, h) = getScreenDimensions()
-                val liveSnapshot = inspectInstagramReelsLayout(topWindow.root, w, h)
-
-                if (!liveSnapshot.isReelsLayout || liveSnapshot.isTransitioning) {
-                    logReelCount("skipped: identity did not stay stable (${liveSnapshot.debugReason})")
-                    return@launch
-                }
-
-                val stableIdentity = liveSnapshot.identity
-                if (stableIdentity.isEmpty) {
-                    logReelCount("skipped: empty identity after stability wait")
-                    return@launch
-                }
-
-                if (stableIdentity != candidate) {
-                    // Identity changed again during the 400ms stability window; re-arm for the newer identity
-                    pendingIdentityCandidate = stableIdentity
-                    scheduleIdentityStabilityCheck(stableIdentity)
-                    return@launch
-                }
-
-                val reason = if (pendingInitialReelCount) {
-                    CountTriggerReason.INACTIVE_TO_ACTIVE
-                } else {
-                    CountTriggerReason.ACTIVE_SWIPE
-                }
-                pendingInitialReelCount = false
-                pendingIdentityCandidate = null
-                tryCountReel(stableIdentity, reason)
-            } finally {
-                safeRecycle(topWindow.root)
+        if (now - pendingIdentitySinceMs >= InstagramReelsConfig.IDENTITY_STABILITY_MS) {
+            val reason = if (pendingInitialReelCount) {
+                CountTriggerReason.INACTIVE_TO_ACTIVE
+            } else {
+                CountTriggerReason.ACTIVE_SWIPE
             }
+            pendingInitialReelCount = false
+            pendingIdentityCandidate = null
+            pendingIdentitySinceMs = 0L
+            tryCountReel(currentIdentity, reason)
         }
     }
 
@@ -1882,13 +1890,8 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     private fun resetReelsRuntimeState(preserveLastCountedIdentity: Boolean) {
-        pendingActiveJob?.cancel()
-        pendingActiveJob = null
-        pendingInactiveJob?.cancel()
-        pendingInactiveJob = null
-        pendingIdentityJob?.cancel()
-        pendingIdentityJob = null
         pendingIdentityCandidate = null
+        pendingIdentitySinceMs = 0L
         reelsPresentSinceMs = null
         reelsMissingSinceMs = null
         pendingInitialReelCount = false
@@ -1910,16 +1913,18 @@ class ScrollAccessibilityService : AccessibilityService() {
      * Single source of truth for "which application is currently in front".
      * Picks the active/focused TYPE_APPLICATION window from `windows` (fallback: top-most TYPE_APPLICATION).
      * Falls back to `rootInActiveWindow` ONLY when `windows` is null or empty.
+     * Throttles `root.refresh()` to at most once per REFRESH_MIN_INTERVAL_MS (~300ms),
+     * falling back to the un-refreshed root if refresh() returns false instead of discarding the window.
      * Caller MUST call `safeRecycle(result.root)` when non-null.
      */
-    private fun getTopApplicationWindow(): TopAppWindow? {
+    private fun getTopApplicationWindow(allowThrottledRefresh: Boolean = true): TopAppWindow? {
         val windowList = try {
             windows
         } catch (_: Exception) {
             null
         }
 
-        if (!windowList.isNullOrEmpty()) {
+        val root: AccessibilityNodeInfo? = if (!windowList.isNullOrEmpty()) {
             val appWindows = windowList.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             if (appWindows.isEmpty()) {
                 return null
@@ -1931,64 +1936,45 @@ class ScrollAccessibilityService : AccessibilityService() {
                     .thenBy { it.layer }
             ) ?: return null
 
-            val root = try {
+            try {
                 bestWindow.root
             } catch (_: Exception) {
                 null
-            } ?: return null
+            }
+        } else {
+            try {
+                rootInActiveWindow
+            } catch (_: Exception) {
+                null
+            }
+        }
 
-            val refreshed = try {
+        if (root == null) return null
+
+        val now = System.currentTimeMillis()
+        if (allowThrottledRefresh && now - lastRootRefreshTimeMs >= OverlayPlayerConfig.REFRESH_MIN_INTERVAL_MS) {
+            lastRootRefreshTimeMs = now
+            try {
                 root.refresh()
             } catch (_: Exception) {
-                false
+                // Fall back to un-refreshed root instead of discarding the window
             }
-            if (!refreshed) {
-                safeRecycle(root)
-                return null
-            }
-
-            val pkg = try {
-                root.packageName?.toString() ?: ""
-            } catch (_: Exception) {
-                ""
-            }
-            if (pkg.isEmpty()) {
-                safeRecycle(root)
-                return null
-            }
-            return TopAppWindow(packageName = pkg, root = root)
-        }
-
-        val fallbackRoot = try {
-            rootInActiveWindow
-        } catch (_: Exception) {
-            null
-        } ?: return null
-
-        val refreshed = try {
-            fallbackRoot.refresh()
-        } catch (_: Exception) {
-            false
-        }
-        if (!refreshed) {
-            safeRecycle(fallbackRoot)
-            return null
         }
 
         val pkg = try {
-            fallbackRoot.packageName?.toString() ?: ""
+            root.packageName?.toString() ?: ""
         } catch (_: Exception) {
             ""
         }
         if (pkg.isEmpty()) {
-            safeRecycle(fallbackRoot)
+            safeRecycle(root)
             return null
         }
-        return TopAppWindow(packageName = pkg, root = fallbackRoot)
+        return TopAppWindow(packageName = pkg, root = root)
     }
 
     private fun getTopApplicationPackageName(): String {
-        val topWindow = getTopApplicationWindow() ?: return ""
+        val topWindow = getTopApplicationWindow(allowThrottledRefresh = false) ?: return ""
         return try {
             topWindow.packageName
         } finally {
@@ -2189,8 +2175,6 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun resetInstaOverlayTracking() {
         instaOverlayPresentSinceMs = null
-        instaOverlayPendingShowJob?.cancel()
-        instaOverlayPendingShowJob = null
         if (_overlayInstaReelsActive.value) {
             updateOverlayInstaReelsActive(false)
             lastOverlayVisibilityChangeMs = System.currentTimeMillis()
@@ -2199,8 +2183,6 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun resetYtOverlayTracking() {
         ytOverlayPresentSinceMs = null
-        ytOverlayPendingShowJob?.cancel()
-        ytOverlayPendingShowJob = null
         if (_overlayYtShortsActive.value) {
             updateOverlayYtShortsActive(false)
             lastOverlayVisibilityChangeMs = System.currentTimeMillis()
@@ -2209,16 +2191,6 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun resetFbOverlayTracking() {
         fbOverlayPresentSinceMs = null
-        fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
-        if (_overlayFbReelsActive.value) {
-            updateOverlayFbReelsActive(false)
-            lastOverlayVisibilityChangeMs = System.currentTimeMillis()
-        }
-    }
-
-    private fun resetFbOverlayTrackingOnWorker() {
-        fbOverlayPresentSinceMs = null
-        fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
         if (_overlayFbReelsActive.value) {
             updateOverlayFbReelsActive(false)
             lastOverlayVisibilityChangeMs = System.currentTimeMillis()
@@ -2241,25 +2213,14 @@ class ScrollAccessibilityService : AccessibilityService() {
         setOverlayActiveForPlatform(platform, true)
         overlayGuardNullTicks = 0
         overlayGuardFirstNullMs = 0L
-        ensureOverlayGuardRunning()
+        ensureDetectionLoopRunning()
+        detectWakeChannel.trySend(Unit)
         logOverlayGuard(
             action = "show",
             reason = "reels_stable",
             packageName = packageName,
             ms = OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS,
             debugMetrics = debugMetrics
-        )
-    }
-
-    private fun onBackKeyDetected() {
-        val targetPlatform = currentVisibleOverlayPlatform()
-            ?: currentPendingShowPlatform()
-            ?: return
-        val pkg = _currentApp.value.ifEmpty { targetPlatform.logName }
-        hideOverlayForPlatform(
-            platform = targetPlatform,
-            reason = "back",
-            packageName = pkg
         )
     }
 
@@ -2284,20 +2245,12 @@ class ScrollAccessibilityService : AccessibilityService() {
             val presentSince = instaOverlayPresentSinceMs
             if (presentSince == null) {
                 instaOverlayPresentSinceMs = now
-                scheduleInstaOverlayShowCheck()
             } else if (now - presentSince >= OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
-                instaOverlayPendingShowJob?.cancel()
-                instaOverlayPendingShowJob = null
                 instaOverlayPresentSinceMs = null
-                val topPkg = getTopApplicationPackageName()
-                if (platformOf(topPkg) == SocialPlatform.INSTAGRAM) {
-                    showOverlayFromStableDetector(SocialPlatform.INSTAGRAM, topPkg, debugMetrics)
-                }
+                showOverlayFromStableDetector(SocialPlatform.INSTAGRAM, packageName, debugMetrics)
             }
         } else {
             instaOverlayPresentSinceMs = null
-            instaOverlayPendingShowJob?.cancel()
-            instaOverlayPendingShowJob = null
             if (_overlayInstaReelsActive.value) {
                 // Ignore a single mid-swipe frame ONLY while scrolling inside an active full-screen pager
                 if (isScrollEvent && hasLargePlayerContainer) return
@@ -2307,41 +2260,6 @@ class ScrollAccessibilityService : AccessibilityService() {
                     packageName = packageName,
                     debugMetrics = debugMetrics
                 )
-            }
-        }
-    }
-
-    private fun scheduleInstaOverlayShowCheck() {
-        instaOverlayPendingShowJob?.cancel()
-        instaOverlayPendingShowJob = serviceScope.launch {
-            delay(OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS)
-            val presentSince = instaOverlayPresentSinceMs ?: return@launch
-            if (_overlayInstaReelsActive.value) return@launch
-            if (System.currentTimeMillis() - presentSince < OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) return@launch
-
-            val topWindow = getTopApplicationWindow() ?: run {
-                instaOverlayPresentSinceMs = null
-                return@launch
-            }
-            try {
-                if (platformOf(topWindow.packageName) != SocialPlatform.INSTAGRAM) {
-                    instaOverlayPresentSinceMs = null
-                    return@launch
-                }
-                val (w, h) = getScreenDimensions()
-                val snapshot = inspectInstagramReelsLayout(topWindow.root, w, h)
-                if (snapshot.isOverlayReelsVisible) {
-                    instaOverlayPresentSinceMs = null
-                    showOverlayFromStableDetector(
-                        platform = SocialPlatform.INSTAGRAM,
-                        packageName = topWindow.packageName,
-                        debugMetrics = snapshot.overlayDebugMetrics()
-                    )
-                } else {
-                    instaOverlayPresentSinceMs = null
-                }
-            } finally {
-                safeRecycle(topWindow.root)
             }
         }
     }
@@ -2367,20 +2285,12 @@ class ScrollAccessibilityService : AccessibilityService() {
             val presentSince = ytOverlayPresentSinceMs
             if (presentSince == null) {
                 ytOverlayPresentSinceMs = now
-                scheduleYtOverlayShowCheck()
             } else if (now - presentSince >= OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
-                ytOverlayPendingShowJob?.cancel()
-                ytOverlayPendingShowJob = null
                 ytOverlayPresentSinceMs = null
-                val topPkg = getTopApplicationPackageName()
-                if (platformOf(topPkg) == SocialPlatform.YOUTUBE) {
-                    showOverlayFromStableDetector(SocialPlatform.YOUTUBE, topPkg, debugMetrics)
-                }
+                showOverlayFromStableDetector(SocialPlatform.YOUTUBE, packageName, debugMetrics)
             }
         } else {
             ytOverlayPresentSinceMs = null
-            ytOverlayPendingShowJob?.cancel()
-            ytOverlayPendingShowJob = null
             if (_overlayYtShortsActive.value) {
                 // Ignore a single mid-swipe frame ONLY while scrolling inside a full-screen Shorts player
                 if (isScrollEvent && hasLargePlayerContainer) return
@@ -2394,253 +2304,607 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun scheduleYtOverlayShowCheck() {
-        ytOverlayPendingShowJob?.cancel()
-        ytOverlayPendingShowJob = serviceScope.launch {
-            delay(OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS)
-            val presentSince = ytOverlayPresentSinceMs ?: return@launch
-            if (_overlayYtShortsActive.value) return@launch
-            if (System.currentTimeMillis() - presentSince < OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) return@launch
-
-            val topWindow = getTopApplicationWindow() ?: run {
-                ytOverlayPresentSinceMs = null
-                return@launch
+    private fun updateFbOverlayOnSnapshot(
+        isMatched: Boolean,
+        isScrollEvent: Boolean,
+        hasLargePlayerContainer: Boolean,
+        packageName: String,
+        debugMetrics: String,
+        missReason: String,
+        now: Long
+    ) {
+        if (isMatched) {
+            if (_overlayFbReelsActive.value) {
+                fbOverlayPresentSinceMs = null
+                return
             }
-            try {
-                if (platformOf(topWindow.packageName) != SocialPlatform.YOUTUBE) {
-                    ytOverlayPresentSinceMs = null
-                    return@launch
-                }
-                val (w, h) = getScreenDimensions()
-                val snapshot = inspectYouTubeShortsLayout(topWindow.root, w, h)
-                if (snapshot.isShortsLayout) {
-                    ytOverlayPresentSinceMs = null
-                    showOverlayFromStableDetector(
-                        platform = SocialPlatform.YOUTUBE,
-                        packageName = topWindow.packageName,
-                        debugMetrics = snapshot.overlayDebugMetrics()
-                    )
-                } else {
-                    ytOverlayPresentSinceMs = null
-                }
-            } finally {
-                safeRecycle(topWindow.root)
+            if (platformOf(packageName) != SocialPlatform.FACEBOOK) {
+                fbOverlayPresentSinceMs = null
+                return
+            }
+            val presentSince = fbOverlayPresentSinceMs
+            if (presentSince == null) {
+                fbOverlayPresentSinceMs = now
+            } else if (now - presentSince >= OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
+                fbOverlayPresentSinceMs = null
+                showOverlayFromStableDetector(SocialPlatform.FACEBOOK, packageName, debugMetrics)
+            }
+        } else {
+            fbOverlayPresentSinceMs = null
+            if (_overlayFbReelsActive.value) {
+                // Ignore a single mid-swipe frame ONLY while scrolling inside a full-screen Reels container
+                if (isScrollEvent && hasLargePlayerContainer) return
+                hideOverlayForPlatform(
+                    platform = SocialPlatform.FACEBOOK,
+                    reason = missReason,
+                    packageName = packageName,
+                    debugMetrics = debugMetrics
+                )
             }
         }
     }
 
     private fun onLeftSupportedApps(pkg: String, reason: String = "other app", elapsedMs: Long = 0L) {
         val logPkg = pkg.ifEmpty { _currentApp.value }
+        foregroundHintPkg = ""
+        pendingScrollEvents.clear()
         updateCurrentApp(pkg)
         hideAllOverlays(reason = reason, elapsedMs = elapsedMs, packageName = logPkg)
         resetReelsRuntimeState(preserveLastCountedIdentity = true)
         resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$pkg")
         updateYtShortsActive(false)
-        scheduleResetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$pkg")
+        resetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_$pkg")
     }
 
-    /**
-     * Unified 100ms Overlay Guard while an overlay is visible.
-     * Hides immediately on the FIRST strict-check miss, wrong foreground app, or 2 consecutive null windows.
-     */
-    private fun ensureOverlayGuardRunning() {
-        if (overlayGuardJob?.isActive == true) return
-        if (!hasAnyVisibleOverlay()) return
+    // =========================================================================
+    // SINGLE BACKGROUND DETECTION LOOP (Dispatchers.Default.limitedParallelism(1))
+    // =========================================================================
+
+    private fun shouldDetectionLoopStayActive(): Boolean {
+        if (isServiceDestroyed || !isScreenOn) return false
+        return isSupportedSocialPackage(foregroundHintPkg) ||
+            isSupportedSocialPackage(_currentApp.value) ||
+            hasAnyVisibleOverlay() ||
+            reelsState == ReelsState.ACTIVE ||
+            ytShortsState == ReelsState.ACTIVE ||
+            fbReelsState == ReelsState.ACTIVE ||
+            anyShortIntervalTimerActive()
+    }
+
+    private fun anyShortIntervalTimerActive(): Boolean {
+        return ytPendingCount ||
+            fbPendingCount ||
+            reelsPresentSinceMs != null ||
+            reelsMissingSinceMs != null ||
+            pendingIdentityCandidate != null ||
+            ytPresentSinceMs != null ||
+            ytMissingSinceMs != null ||
+            fbPresentSinceMs != null ||
+            fbMissingSinceMs != null ||
+            instaOverlayPresentSinceMs != null ||
+            ytOverlayPresentSinceMs != null ||
+            fbOverlayPresentSinceMs != null
+    }
+
+    private fun computeNextWaitIntervalMs(now: Long): Long {
+        if (anyShortIntervalTimerActive() ||
+            (now - lastBurstSignalMs.get() < OverlayPlayerConfig.BURST_DURATION_MS)
+        ) {
+            return OverlayPlayerConfig.GUARD_INTERVAL_BURST_MS
+        }
+        if (hasAnyVisibleOverlay() ||
+            reelsState == ReelsState.ACTIVE ||
+            ytShortsState == ReelsState.ACTIVE ||
+            fbReelsState == ReelsState.ACTIVE
+        ) {
+            return OverlayPlayerConfig.GUARD_INTERVAL_NORMAL_MS
+        }
+        return Long.MAX_VALUE
+    }
+
+    private fun ensureDetectionLoopRunning() {
+        if (isServiceDestroyed || !isScreenOn) return
+        if (detectionLoopJob?.isActive == true) return
 
         lateinit var launchedJob: Job
-        launchedJob = serviceScope.launch {
+        launchedJob = serviceScope.launch(detectDispatcher) {
             try {
-                while (isActive) {
-                    if (!hasAnyVisibleOverlay()) break
-                    delay(OverlayPlayerConfig.OVERLAY_GUARD_INTERVAL_MS)
-                    if (!hasAnyVisibleOverlay()) break
-
-                    val visiblePlatform = currentVisibleOverlayPlatform() ?: break
-                    val shouldContinue = runVisibleGuardTick(visiblePlatform)
-                    if (!shouldContinue) break
-                }
+                runDetectionLoop()
             } finally {
-                if (overlayGuardJob === launchedJob) {
-                    overlayGuardJob = null
-                }
-                if (!isServiceDestroyed && hasAnyVisibleOverlay()) {
-                    ensureOverlayGuardRunning()
+                if (detectionLoopJob === launchedJob) {
+                    detectionLoopJob = null
                 }
             }
         }
-        overlayGuardJob = launchedJob
+        detectionLoopJob = launchedJob
     }
 
-    private suspend fun runVisibleGuardTick(visiblePlatform: SocialPlatform): Boolean {
-        val topWindow = getTopApplicationWindow()
-        if (topWindow == null) {
-            val now = System.currentTimeMillis()
-            if (overlayGuardNullTicks == 0) {
-                overlayGuardFirstNullMs = now
+    private fun stopDetectionLoop() {
+        detectionLoopJob?.cancel()
+        detectionLoopJob = null
+        pendingWindowStateChanged.set(false)
+        pendingWindowsChanged.set(false)
+        pendingContentChanged.set(false)
+        pendingScrollEvents.clear()
+        perfStatsTracker.resetWindow()
+    }
+
+    private suspend fun runDetectionLoop() {
+        val failureTimestamps = ArrayDeque<Long>()
+        var lastHandledSeq = -1L
+        var lastScanTimeMs = 0L
+        var lastScannedPkg = ""
+        var lastScannedWinId = -1
+        var lastScannedChildCount = -1
+        var lastFbQuickSig = 0L
+        var lastFbQuickSigPkg = ""
+        var lastFbFullScanMs = 0L
+
+        while (coroutineContext.isActive && !isServiceDestroyed && isScreenOn) {
+            if (!shouldDetectionLoopStayActive()) {
+                break
             }
-            overlayGuardNullTicks++
-            if (overlayGuardNullTicks >= OverlayPlayerConfig.OVERLAY_NO_WINDOW_HIDE_TICKS) {
-                val elapsed = (now - overlayGuardFirstNullMs).coerceAtLeast(0L)
+
+            try {
+                val loopNow = System.currentTimeMillis()
+                val currentSeq = eventSeq.get()
+                val hasPendingBurst = pendingWindowStateChanged.get() ||
+                    pendingWindowsChanged.get() ||
+                    pendingContentChanged.get() ||
+                    !pendingScrollEvents.isEmpty()
+
+                if (currentSeq == lastHandledSeq && !hasPendingBurst) {
+                    val waitMs = computeNextWaitIntervalMs(loopNow)
+                    if (waitMs == Long.MAX_VALUE) {
+                        detectWakeChannel.receive()
+                    } else {
+                        withTimeoutOrNull(waitMs) {
+                            detectWakeChannel.receive()
+                        }
+                    }
+                    if (!coroutineContext.isActive || isServiceDestroyed || !isScreenOn) break
+                    if (!shouldDetectionLoopStayActive()) break
+                }
+
+                val now = System.currentTimeMillis()
+                val latestSeq = eventSeq.get()
+                val hasNewEvents = latestSeq != lastHandledSeq
+                lastHandledSeq = latestSeq
+
+                val isWinStateChanged = pendingWindowStateChanged.getAndSet(false)
+                val isWinChanged = pendingWindowsChanged.getAndSet(false)
+                val isContentChanged = pendingContentChanged.getAndSet(false)
+                val scrollBatch = drainPendingScrollEvents()
+
+                val isBurst = isWinStateChanged || isWinChanged || scrollBatch.isNotEmpty() ||
+                    (now - lastBurstSignalMs.get() < OverlayPlayerConfig.BURST_DURATION_MS)
+                val timerActive = anyShortIntervalTimerActive()
+
+                // Coalesce rapid idle content-changed events to <= 10 Hz when not in burst or pending timer
+                if (!isBurst && !timerActive && isContentChanged &&
+                    now - lastScanTimeMs < OverlayPlayerConfig.GUARD_INTERVAL_BURST_MS
+                ) {
+                    val remaining = (OverlayPlayerConfig.GUARD_INTERVAL_BURST_MS - (now - lastScanTimeMs))
+                        .coerceAtLeast(15L)
+                    delay(remaining)
+                    if (!coroutineContext.isActive || isServiceDestroyed || !isScreenOn) break
+                }
+
+                val evalNow = System.currentTimeMillis()
+                val topWindow = getTopApplicationWindow(allowThrottledRefresh = true)
+                if (topWindow == null) {
+                    withContext(Dispatchers.Main) {
+                        applyDetectionPayloadOnMain(
+                            DetectionEvalPayload.NullWindow(
+                                isWindowStateChanged = isWinStateChanged,
+                                now = evalNow
+                            )
+                        )
+                    }
+                    continue
+                }
+
+                val payload: DetectionEvalPayload? = try {
+                    val topPkg = topWindow.packageName
+                    if (isTransientAppDialogPackage(topPkg)) {
+                        null
+                    } else {
+                        val platform = platformOf(topPkg)
+                        if (platform == null) {
+                            lastScannedPkg = ""
+                            lastScannedWinId = -1
+                            lastScannedChildCount = -1
+                            lastFbQuickSig = 0L
+                            lastFbFullScanMs = 0L
+                            DetectionEvalPayload.ExternalPackage(
+                                topPkg = topPkg,
+                                isWindowStateChanged = isWinStateChanged,
+                                now = evalNow
+                            )
+                        } else {
+                            val winId = try { topWindow.root.windowId } catch (_: Exception) { -1 }
+                            val childCount = try { topWindow.root.childCount } catch (_: Exception) { 0 }
+                            val inBurstNow = isWinStateChanged || isWinChanged || scrollBatch.isNotEmpty() ||
+                                (evalNow - lastBurstSignalMs.get() < OverlayPlayerConfig.BURST_DURATION_MS)
+
+                            val skipUnchangedTick = !hasNewEvents &&
+                                !inBurstNow &&
+                                !timerActive &&
+                                topPkg == lastScannedPkg &&
+                                winId == lastScannedWinId &&
+                                childCount == lastScannedChildCount &&
+                                lastScanTimeMs > 0L &&
+                                (evalNow - lastScanTimeMs < 1000L)
+
+                            val skipFbIdleContent = platform == SocialPlatform.FACEBOOK &&
+                                !skipUnchangedTick &&
+                                isContentChanged &&
+                                !inBurstNow &&
+                                !timerActive &&
+                                topPkg == lastFbQuickSigPkg &&
+                                lastFbFullScanMs > 0L &&
+                                (evalNow - lastFbFullScanMs < 1000L) &&
+                                run {
+                                    val sig = FacebookReelsDetector.computeQuickLayoutSignature(topWindow.root)
+                                    sig == lastFbQuickSig
+                                }
+
+                            if (skipUnchangedTick || skipFbIdleContent) {
+                                when (platform) {
+                                    SocialPlatform.INSTAGRAM -> DetectionEvalPayload.InstagramFrame(
+                                        topPkg = topPkg,
+                                        snapshot = null,
+                                        scrollEvents = scrollBatch,
+                                        isWindowStateChanged = isWinStateChanged,
+                                        now = evalNow
+                                    )
+                                    SocialPlatform.YOUTUBE -> DetectionEvalPayload.YouTubeFrame(
+                                        topPkg = topPkg,
+                                        snapshot = null,
+                                        scrollEvents = scrollBatch,
+                                        isWindowStateChanged = isWinStateChanged,
+                                        now = evalNow
+                                    )
+                                    SocialPlatform.FACEBOOK -> DetectionEvalPayload.FacebookFrame(
+                                        topPkg = topPkg,
+                                        snapshot = null,
+                                        scrollEvents = scrollBatch,
+                                        isWindowStateChanged = isWinStateChanged,
+                                        now = evalNow
+                                    )
+                                }
+                            } else {
+                                val (screenW, screenH) = getScreenDimensions()
+                                val scanStartNs = System.nanoTime()
+                                val builtPayload: DetectionEvalPayload = when (platform) {
+                                    SocialPlatform.INSTAGRAM -> {
+                                        val snap = inspectInstagramReelsLayout(topWindow.root, screenW, screenH)
+                                        val durationMs = (System.nanoTime() - scanStartNs) / 1_000_000.0
+                                        perfStatsTracker.recordScan(
+                                            durationMs = durationMs,
+                                            nodesVisited = snap.nodesVisited,
+                                            platformName = platform.logName,
+                                            nowMs = evalNow,
+                                            logger = ::logReelCount
+                                        )
+                                        maybeTriggerTreeDump(topWindow.root, snap)
+                                        DetectionEvalPayload.InstagramFrame(
+                                            topPkg = topPkg,
+                                            snapshot = snap,
+                                            scrollEvents = scrollBatch,
+                                            isWindowStateChanged = isWinStateChanged,
+                                            now = evalNow
+                                        )
+                                    }
+                                    SocialPlatform.YOUTUBE -> {
+                                        val snap = inspectYouTubeShortsLayout(topWindow.root, screenW, screenH)
+                                        val durationMs = (System.nanoTime() - scanStartNs) / 1_000_000.0
+                                        perfStatsTracker.recordScan(
+                                            durationMs = durationMs,
+                                            nodesVisited = snap.nodesVisited,
+                                            platformName = platform.logName,
+                                            nowMs = evalNow,
+                                            logger = ::logReelCount
+                                        )
+                                        maybeTriggerYouTubeTreeDump(topWindow.root, snap)
+                                        DetectionEvalPayload.YouTubeFrame(
+                                            topPkg = topPkg,
+                                            snapshot = snap,
+                                            scrollEvents = scrollBatch,
+                                            isWindowStateChanged = isWinStateChanged,
+                                            now = evalNow
+                                        )
+                                    }
+                                    SocialPlatform.FACEBOOK -> {
+                                        val snap = FacebookReelsDetector.evaluate(
+                                            root = topWindow.root,
+                                            screenW = screenW,
+                                            screenH = screenH,
+                                            packageName = topPkg
+                                        )
+                                        val durationMs = (System.nanoTime() - scanStartNs) / 1_000_000.0
+                                        perfStatsTracker.recordScan(
+                                            durationMs = durationMs,
+                                            nodesVisited = snap.nodesVisited,
+                                            platformName = platform.logName,
+                                            nowMs = evalNow,
+                                            logger = ::logReelCount
+                                        )
+                                        lastFbQuickSig = FacebookReelsDetector.computeQuickLayoutSignature(topWindow.root)
+                                        lastFbQuickSigPkg = topPkg
+                                        lastFbFullScanMs = evalNow
+                                        maybeTriggerFacebookTreeDump(topWindow.root, snap)
+                                        DetectionEvalPayload.FacebookFrame(
+                                            topPkg = topPkg,
+                                            snapshot = snap,
+                                            scrollEvents = scrollBatch,
+                                            isWindowStateChanged = isWinStateChanged,
+                                            now = evalNow
+                                        )
+                                    }
+                                }
+                                lastScanTimeMs = evalNow
+                                lastScannedPkg = topPkg
+                                lastScannedWinId = winId
+                                lastScannedChildCount = childCount
+                                builtPayload
+                            }
+                        }
+                    }
+                } finally {
+                    safeRecycle(topWindow.root)
+                }
+
+                if (payload != null) {
+                    withContext(Dispatchers.Main) {
+                        applyDetectionPayloadOnMain(payload)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val failNow = System.currentTimeMillis()
+                failureTimestamps.addLast(failNow)
+                while (failureTimestamps.isNotEmpty() &&
+                    failNow - failureTimestamps.first() > OverlayPlayerConfig.FAILURE_WINDOW_MS
+                ) {
+                    failureTimestamps.removeFirst()
+                }
+                Log.e(
+                    TAG_SERVICE,
+                    "Error in background detection loop (${failureTimestamps.size}/${OverlayPlayerConfig.FAILURE_LIMIT})",
+                    e
+                )
+                if (failureTimestamps.size >= OverlayPlayerConfig.FAILURE_LIMIT) {
+                    logReelCount(
+                        "DetectionLoop stopped: exceeded ${OverlayPlayerConfig.FAILURE_LIMIT} failures within ${OverlayPlayerConfig.FAILURE_WINDOW_MS}ms"
+                    )
+                    break
+                }
+                delay(OverlayPlayerConfig.BACKOFF_MS)
+            }
+        }
+    }
+
+    private fun drainPendingScrollEvents(): List<ScrollEventData> {
+        val first = pendingScrollEvents.poll() ?: return emptyList()
+        val list = ArrayList<ScrollEventData>(4)
+        list.add(first)
+        while (true) {
+            val next = pendingScrollEvents.poll() ?: break
+            list.add(next)
+        }
+        return list
+    }
+
+    private fun applyDetectionPayloadOnMain(payload: DetectionEvalPayload) {
+        if (isServiceDestroyed) return
+        when (payload) {
+            is DetectionEvalPayload.NullWindow -> {
+                val now = payload.now
+                if (hasAnyVisibleOverlay()) {
+                    if (overlayGuardNullTicks == 0) {
+                        overlayGuardFirstNullMs = now
+                    }
+                    overlayGuardNullTicks++
+                    if (overlayGuardNullTicks >= OverlayPlayerConfig.OVERLAY_NO_WINDOW_HIDE_TICKS) {
+                        val elapsed = (now - overlayGuardFirstNullMs).coerceAtLeast(0L)
+                        overlayGuardNullTicks = 0
+                        overlayGuardFirstNullMs = 0L
+                        onLeftSupportedApps("", reason = "no window", elapsedMs = elapsed)
+                        return
+                    }
+                }
+                if (ytPendingCount && ytShortsState == ReelsState.ACTIVE) {
+                    val waitMs = currentYtPendingWaitMs(now)
+                    if (waitMs >= YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
+                        logReelCount(
+                            "yt skipped: identity timeout (null root) | handle=none | caption=dropped | topFrac=n/a (stableMs=0, waitMs=$waitMs)"
+                        )
+                        stopYtPendingCycle()
+                    }
+                }
+                if (fbInForeground && fbReelsState == ReelsState.ACTIVE && !fbIsFrozen) {
+                    if (fbPendingCount) {
+                        val waitMs = now - fbPendingStartedAtMs
+                        if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
+                            logReelCount("fb skipped: identity timeout (null root) (stableMs=0, waitMs=$waitMs)")
+                            stopFbPendingCycle()
+                        }
+                    }
+                    if (!payload.isWindowStateChanged) {
+                        scheduleFbInactiveIfMissing(now, "null topApplicationWindow")
+                    }
+                }
+            }
+
+            is DetectionEvalPayload.ExternalPackage -> {
                 overlayGuardNullTicks = 0
                 overlayGuardFirstNullMs = 0L
-                onLeftSupportedApps("", reason = "no window", elapsedMs = elapsed)
-                return false
-            }
-            return true
-        }
-
-        overlayGuardNullTicks = 0
-        overlayGuardFirstNullMs = 0L
-
-        try {
-            val topPkg = topWindow.packageName
-            if (isTransientAppDialogPackage(topPkg)) {
-                return true
-            }
-
-            if (platformOf(topPkg) != visiblePlatform) {
-                if (!isSupportedSocialPackage(topPkg)) {
-                    onLeftSupportedApps(topPkg, reason = "other app", elapsedMs = 0L)
-                } else {
-                    hideOverlayForPlatform(
-                        platform = visiblePlatform,
-                        reason = "other app",
-                        packageName = topPkg
-                    )
+                val exitReason = if (payload.isWindowStateChanged) "window changed" else "other app"
+                onLeftSupportedApps(payload.topPkg, reason = exitReason, elapsedMs = 0L)
+                if (!isHomeOrRecentsPackage(payload.topPkg)) {
+                    scheduleServiceStop()
                 }
-                return false
             }
 
-            val result = evaluatePlatformReelsMatch(visiblePlatform, topWindow)
-            if (!result.matched) {
-                hideOverlayForPlatform(
-                    platform = visiblePlatform,
-                    reason = "guard miss (${result.detailReason})",
-                    packageName = topPkg,
-                    debugMetrics = result.metrics
-                )
-                return false
+            is DetectionEvalPayload.InstagramFrame -> {
+                overlayGuardNullTicks = 0
+                overlayGuardFirstNullMs = 0L
+                applyInstagramFrameOnMain(payload)
             }
-            return true
-        } finally {
-            safeRecycle(topWindow.root)
-        }
-    }
 
-    private data class OverlayEvalResult(
-        val matched: Boolean,
-        val metrics: String,
-        val detailReason: String
-    )
+            is DetectionEvalPayload.YouTubeFrame -> {
+                overlayGuardNullTicks = 0
+                overlayGuardFirstNullMs = 0L
+                applyYouTubeFrameOnMain(payload)
+            }
 
-    private suspend fun evaluatePlatformReelsMatch(
-        platform: SocialPlatform,
-        topWindow: TopAppWindow
-    ): OverlayEvalResult {
-        val (w, h) = getScreenDimensions()
-        return when (platform) {
-            SocialPlatform.INSTAGRAM -> {
-                val snapshot = inspectInstagramReelsLayout(topWindow.root, w, h)
-                OverlayEvalResult(
-                    matched = snapshot.isOverlayReelsVisible,
-                    metrics = snapshot.overlayDebugMetrics(),
-                    detailReason = snapshot.debugReason
-                )
-            }
-            SocialPlatform.YOUTUBE -> {
-                val snapshot = inspectYouTubeShortsLayout(topWindow.root, w, h)
-                OverlayEvalResult(
-                    matched = snapshot.isShortsLayout,
-                    metrics = snapshot.overlayDebugMetrics(),
-                    detailReason = snapshot.debugReason
-                )
-            }
-            SocialPlatform.FACEBOOK -> {
-                withContext(Dispatchers.Default) {
-                    val snapshot = FacebookReelsDetector.evaluate(
-                        root = topWindow.root,
-                        screenW = w,
-                        screenH = h,
-                        packageName = topWindow.packageName
-                    )
-                    val matched = !snapshot.isSheetFrozen &&
-                        snapshot.isReelsLayout &&
-                        snapshot.excludedScreenReason.isEmpty() &&
-                        snapshot.selectedNonReelsTab.isEmpty()
-                    OverlayEvalResult(
-                        matched = matched,
-                        metrics = snapshot.overlayDebugMetrics(),
-                        detailReason = snapshot.debugReason
-                    )
-                }
+            is DetectionEvalPayload.FacebookFrame -> {
+                overlayGuardNullTicks = 0
+                overlayGuardFirstNullMs = 0L
+                applyFacebookFrameOnMain(payload)
             }
         }
     }
 
-    private fun handleYouTubeAccessibilityEvent(event: AccessibilityEvent, topWindow: TopAppWindow) {
-        try {
-            val now = System.currentTimeMillis()
-            val eventType = event.eventType
-            val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
-            val isWindowStateChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-            val isWindowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+    private fun applyInstagramFrameOnMain(frame: DetectionEvalPayload.InstagramFrame) {
+        if (!isSameSupportedPlatform(_currentApp.value, frame.topPkg)) {
+            updateCurrentApp(frame.topPkg)
+            startMonitoringService()
+        }
+        foregroundHintPkg = frame.topPkg
+        if (_overlayYtShortsActive.value || ytShortsState == ReelsState.ACTIVE || ytPresentSinceMs != null || ytPendingCount) {
+            hideOverlayForPlatform(SocialPlatform.YOUTUBE, reason = "other app", packageName = frame.topPkg)
+            resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_${frame.topPkg}")
+        }
+        if (_overlayFbReelsActive.value || fbInForeground || fbReelsState == ReelsState.ACTIVE || fbPresentSinceMs != null || fbPendingCount) {
+            hideOverlayForPlatform(SocialPlatform.FACEBOOK, reason = "other app", packageName = frame.topPkg)
+            resetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_${frame.topPkg}")
+        }
 
-            // Throttle rapid content-changed bursts to 100ms; never drop scroll hints or window transitions
-            if (!isScrollEvent && !isWindowStateChanged && !(isWindowsChanged && hasAnyVisibleOverlay()) &&
-                now - lastYtTreeScanTimeMs < YouTubeShortsConfig.TREE_SCAN_MIN_INTERVAL_MS
-            ) {
-                return
-            }
-            lastYtTreeScanTimeMs = now
+        val snapshot = frame.snapshot ?: return
+        val now = frame.now
+        val isScrollEvent = frame.scrollEvents.isNotEmpty()
+        for (scroll in frame.scrollEvents) {
+            handleInstagramScrollEvent(scroll, snapshot)
+        }
 
-            val root = topWindow.root
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = inspectYouTubeShortsLayout(root, screenW, screenH)
+        val metrics = snapshot.overlayDebugMetrics()
+        val hasLargePlayerContainer = snapshot.hasFullScreenClipsPager &&
+            !snapshot.hasExcludedScreenId &&
+            snapshot.selectedNonReelsTab.isEmpty() &&
+            !snapshot.hasCommentThreadEditText &&
+            !snapshot.hasVisibleEditText
 
-            if (isScrollEvent) {
-                handleYouTubeScrollHint(event, snapshot, now)
-            }
+        if (frame.isWindowStateChanged && !snapshot.isOverlayReelsVisible) {
+            hideOverlayForPlatform(
+                platform = SocialPlatform.INSTAGRAM,
+                reason = "window changed (${snapshot.debugReason})",
+                packageName = frame.topPkg,
+                debugMetrics = metrics
+            )
+        } else {
+            updateInstaOverlayOnSnapshot(
+                isMatched = snapshot.isOverlayReelsVisible,
+                isScrollEvent = isScrollEvent,
+                hasLargePlayerContainer = hasLargePlayerContainer,
+                packageName = frame.topPkg,
+                debugMetrics = metrics,
+                missReason = snapshot.debugReason,
+                now = now
+            )
+        }
 
-            maybeTriggerYouTubeTreeDump(root, snapshot)
+        if (isScrollEvent && reelsState == ReelsState.ACTIVE && !snapshot.isReelsLayout) {
+            return
+        }
+        processReelsStateMachine(snapshot, now)
+    }
 
-            // Separate overlay visibility tracker (300ms stable show; immediate hide on miss)
-            val metrics = snapshot.overlayDebugMetrics()
-            val hasLargePlayerContainer = snapshot.hasFullScreenPlayer &&
-                !snapshot.hasYoutubeLogo &&
-                snapshot.selectedNonShortsTab.isEmpty() &&
-                !snapshot.hasBlockingSheet &&
-                !snapshot.hasVisibleEditText
+    private fun applyYouTubeFrameOnMain(frame: DetectionEvalPayload.YouTubeFrame) {
+        if (!isSameSupportedPlatform(_currentApp.value, frame.topPkg)) {
+            updateCurrentApp(frame.topPkg)
+            startMonitoringService()
+        }
+        foregroundHintPkg = frame.topPkg
+        if (_overlayInstaReelsActive.value || reelsState == ReelsState.ACTIVE || reelsPresentSinceMs != null) {
+            hideOverlayForPlatform(SocialPlatform.INSTAGRAM, reason = "other app", packageName = frame.topPkg)
+            resetReelsRuntimeState(preserveLastCountedIdentity = true)
+        }
+        if (_overlayFbReelsActive.value || fbInForeground || fbReelsState == ReelsState.ACTIVE || fbPresentSinceMs != null || fbPendingCount) {
+            hideOverlayForPlatform(SocialPlatform.FACEBOOK, reason = "other app", packageName = frame.topPkg)
+            resetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_${frame.topPkg}")
+        }
 
-            if (isWindowStateChanged && !snapshot.isShortsLayout) {
-                hideOverlayForPlatform(
-                    platform = SocialPlatform.YOUTUBE,
-                    reason = "window changed (${snapshot.debugReason})",
-                    packageName = topWindow.packageName,
-                    debugMetrics = metrics
-                )
-            } else {
-                updateYtOverlayOnSnapshot(
-                    isMatched = snapshot.isShortsLayout,
-                    isScrollEvent = isScrollEvent,
-                    hasLargePlayerContainer = hasLargePlayerContainer,
-                    packageName = topWindow.packageName,
-                    debugMetrics = metrics,
-                    missReason = snapshot.debugReason,
-                    now = now
-                )
-            }
+        val snapshot = frame.snapshot ?: return
+        val now = frame.now
+        val isScrollEvent = frame.scrollEvents.isNotEmpty()
+        for (scroll in frame.scrollEvents) {
+            handleYouTubeScrollHintData(scroll, snapshot, now)
+        }
 
-            // BUG 2 & BUG 4: On scroll events while ACTIVE, never treat a mid-swipe frame as layout exit
-            if (isScrollEvent && ytShortsState == ReelsState.ACTIVE && !snapshot.isShortsLayout) {
-                return
-            }
+        val metrics = snapshot.overlayDebugMetrics()
+        val hasLargePlayerContainer = snapshot.hasFullScreenPlayer &&
+            !snapshot.hasYoutubeLogo &&
+            snapshot.selectedNonShortsTab.isEmpty() &&
+            !snapshot.hasBlockingSheet &&
+            !snapshot.hasVisibleEditText
 
+        if (frame.isWindowStateChanged && !snapshot.isShortsLayout) {
+            hideOverlayForPlatform(
+                platform = SocialPlatform.YOUTUBE,
+                reason = "window changed (${snapshot.debugReason})",
+                packageName = frame.topPkg,
+                debugMetrics = metrics
+            )
+        } else {
+            updateYtOverlayOnSnapshot(
+                isMatched = snapshot.isShortsLayout,
+                isScrollEvent = isScrollEvent,
+                hasLargePlayerContainer = hasLargePlayerContainer,
+                packageName = frame.topPkg,
+                debugMetrics = metrics,
+                missReason = snapshot.debugReason,
+                now = now
+            )
+        }
+
+        // On scroll events while ACTIVE, never treat a mid-swipe frame as layout exit
+        if (!(isScrollEvent && ytShortsState == ReelsState.ACTIVE && !snapshot.isShortsLayout)) {
             processYtShortsStateMachine(snapshot, now)
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error processing YouTube accessibility tree", e)
-        } finally {
-            safeRecycle(topWindow.root)
         }
+
+        if (ytPendingCount && ytShortsState == ReelsState.ACTIVE) {
+            processYtPendingSnapshot(snapshot, now)
+        }
+    }
+
+    private fun applyFacebookFrameOnMain(frame: DetectionEvalPayload.FacebookFrame) {
+        fbInForeground = true
+        fbActivePackageName = frame.topPkg
+        if (!isSameSupportedPlatform(_currentApp.value, frame.topPkg)) {
+            updateCurrentApp(frame.topPkg)
+            startMonitoringService()
+        }
+        foregroundHintPkg = frame.topPkg
+        if (_overlayInstaReelsActive.value || reelsState == ReelsState.ACTIVE || reelsPresentSinceMs != null) {
+            hideOverlayForPlatform(SocialPlatform.INSTAGRAM, reason = "other app", packageName = frame.topPkg)
+            resetReelsRuntimeState(preserveLastCountedIdentity = true)
+        }
+        if (_overlayYtShortsActive.value || ytShortsState == ReelsState.ACTIVE || ytPresentSinceMs != null || ytPendingCount) {
+            hideOverlayForPlatform(SocialPlatform.YOUTUBE, reason = "other app", packageName = frame.topPkg)
+            resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "switched_to_${frame.topPkg}")
+        }
+
+        val snapshot = frame.snapshot ?: return
+        processFacebookSnapshotOnMain(
+            snapshot = snapshot,
+            scrollEvents = frame.scrollEvents,
+            isWindowStateChanged = frame.isWindowStateChanged,
+            effectivePkg = frame.topPkg,
+            now = frame.now
+        )
     }
 
     private fun inspectYouTubeShortsLayout(
@@ -2664,18 +2928,15 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * BUG 1 & BUG 2:
      * Scroll event is a swipe transition hint only (never resets state to INACTIVE).
-     * Cancels any previous pending timer and starts a fresh 100ms Handler polling cycle.
+     * Cancels any previous pending timer and starts a fresh 100ms unified-loop polling cycle.
      */
-    private fun handleYouTubeScrollHint(
-        event: AccessibilityEvent,
+    private fun handleYouTubeScrollHintData(
+        scroll: ScrollEventData,
         snapshot: YtShortsLayoutSnapshot?,
         now: Long
     ) {
-        val source = try { event.source } catch (_: Exception) { null }
-        val sourceViewId = try { source?.viewIdResourceName ?: "" } catch (_: Exception) { "" }
-        safeRecycle(source)
+        val sourceViewId = scroll.sourceViewId
 
         if (ytShortsState != ReelsState.ACTIVE) return
         if (snapshot?.hasVisibleEditText == true) return
@@ -2683,11 +2944,9 @@ class ScrollAccessibilityService : AccessibilityService() {
         // Swipe transition = new reel signal, NOT exit -> cancel any pending INACTIVE countdown
         lastYtScrollHintTimeMs = now
         ytMissingSinceMs = null
-        ytPendingInactiveJob?.cancel()
-        ytPendingInactiveJob = null
         updateLastScrollTime()
 
-        // Cancel old pending timer and start fresh 100ms polling cycle for the new swipe
+        // Restart pending identity cycle for the new swipe
         startYtPendingCycle("scroll_hint(${sourceViewId.ifEmpty { "unknown" }})", now)
 
         logReelCount(
@@ -2703,20 +2962,15 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun processYtShortsStateMachine(snapshot: YtShortsLayoutSnapshot, now: Long) {
         if (snapshot.isShortsLayout) {
-            // Either reel_recycler or right-side fingerprint is present -> cancel any pending INACTIVE transition
+            // Layout matched -> cancel any pending INACTIVE transition
             ytMissingSinceMs = null
-            ytPendingInactiveJob?.cancel()
-            ytPendingInactiveJob = null
 
             when (ytShortsState) {
                 ReelsState.INACTIVE -> {
                     val presentSince = ytPresentSinceMs
                     if (presentSince == null) {
                         ytPresentSinceMs = now
-                        scheduleYtActiveTransitionCheck()
                     } else if (now - presentSince >= YouTubeShortsConfig.ACTIVE_DEBOUNCE_MS) {
-                        ytPendingActiveJob?.cancel()
-                        ytPendingActiveJob = null
                         transitionYtToActive(snapshot, now)
                     }
                 }
@@ -2725,7 +2979,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 }
             }
         } else {
-            // BUG 2 & BUG 4: Transition frame with missing right column / empty identity must NOT
+            // Transition frame with missing right column / empty identity must NOT
             // immediately change state or cancel the pending polling timer.
             // Only start the 1000ms INACTIVE timer when BOTH reel_recycler AND right column are missing.
             val bothMissing = !snapshot.hasReelRecycler && !snapshot.rightColumn.matched
@@ -2737,79 +2991,15 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun handleYtLayoutMissing(now: Long, reason: String) {
         ytPresentSinceMs = null
-        ytPendingActiveJob?.cancel()
-        ytPendingActiveJob = null
 
         if (ytShortsState == ReelsState.ACTIVE) {
-            // BUG 2 & BUG 4: Keep state ACTIVE and keep pending poll running during transition frames.
+            // Keep state ACTIVE and keep pending poll running during transition frames.
             // Only transition INACTIVE after 1000ms of continuous absence.
             val missingSince = ytMissingSinceMs
             if (missingSince == null) {
                 ytMissingSinceMs = now
-                scheduleYtInactiveTransitionCheck(reason)
             } else if (now - missingSince >= YouTubeShortsConfig.INACTIVE_DEBOUNCE_MS) {
-                ytPendingInactiveJob?.cancel()
-                ytPendingInactiveJob = null
                 transitionYtToInactive(reason)
-            }
-        }
-    }
-
-    private fun scheduleYtActiveTransitionCheck() {
-        ytPendingActiveJob?.cancel()
-        ytPendingActiveJob = serviceScope.launch {
-            delay(YouTubeShortsConfig.ACTIVE_DEBOUNCE_MS)
-            val presentSince = ytPresentSinceMs ?: return@launch
-            if (ytShortsState != ReelsState.INACTIVE) return@launch
-            if (System.currentTimeMillis() - presentSince < YouTubeShortsConfig.ACTIVE_DEBOUNCE_MS) return@launch
-
-            val topWindow = getTopApplicationWindow() ?: return@launch
-            try {
-                if (!topWindow.packageName.contains("youtube", ignoreCase = true)) {
-                    return@launch
-                }
-                val (w, h) = getScreenDimensions()
-                val liveSnapshot = inspectYouTubeShortsLayout(topWindow.root, w, h)
-                if (liveSnapshot.isShortsLayout) {
-                    transitionYtToActive(liveSnapshot, System.currentTimeMillis())
-                } else {
-                    ytPresentSinceMs = null
-                }
-            } finally {
-                safeRecycle(topWindow.root)
-            }
-        }
-    }
-
-    private fun scheduleYtInactiveTransitionCheck(reason: String) {
-        ytPendingInactiveJob?.cancel()
-        ytPendingInactiveJob = serviceScope.launch {
-            delay(YouTubeShortsConfig.INACTIVE_DEBOUNCE_MS)
-            val missingSince = ytMissingSinceMs ?: return@launch
-            if (ytShortsState != ReelsState.ACTIVE) return@launch
-            val now = System.currentTimeMillis()
-            if (now - missingSince < YouTubeShortsConfig.INACTIVE_DEBOUNCE_MS) return@launch
-
-            val topWindow = getTopApplicationWindow()
-            try {
-                if (topWindow == null ||
-                    !topWindow.packageName.contains("youtube", ignoreCase = true)
-                ) {
-                    transitionYtToInactive(reason)
-                    return@launch
-                }
-                val (w, h) = getScreenDimensions()
-                val liveSnapshot = inspectYouTubeShortsLayout(topWindow.root, w, h)
-                // Only go INACTIVE when BOTH reel_recycler AND right-column fingerprint are missing (or EditText visible)
-                if (!liveSnapshot.isShortsLayout &&
-                    ((!liveSnapshot.hasReelRecycler && !liveSnapshot.rightColumn.matched) || liveSnapshot.hasVisibleEditText)
-                ) {
-                    transitionYtToInactive(liveSnapshot.debugReason)
-                } else {
-                    ytMissingSinceMs = null
-                }
-            } finally {
-                safeRecycle(topWindow?.root)
             }
         }
     }
@@ -2821,7 +3011,6 @@ class ScrollAccessibilityService : AccessibilityService() {
         updateYtShortsActive(true)
         updateLastScrollTime()
 
-        // BUG 1: Start 100ms Handler polling immediately on INACTIVE -> ACTIVE
         val seedIdentity = if (!snapshot.identity.isEmpty && !isDuplicateInRecentYtIdentities(snapshot.identity)) {
             snapshot.identity
         } else {
@@ -2854,21 +3043,21 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Called on accessibility events while Shorts is ACTIVE.
-     * - If a late caption arrives for the currently counted handle, updates key silently (BUG 3).
+     * Called on accessibility snapshots while Shorts is ACTIVE.
+     * - If a late caption arrives for the currently counted handle, updates key silently.
      * - If a brand-new handle appears while not pending (e.g. swipe without scroll event),
-     *   starts the 100ms Handler polling cycle so it resolves even if events stop (BUG 1).
+     *   starts the 100ms pending cycle so it resolves deterministically in the detection loop.
      */
     private fun onYtActiveSnapshotObserved(snapshot: YtShortsLayoutSnapshot, now: Long) {
         val currentIdentity = snapshot.identity
         if (currentIdentity.isEmpty) return
 
-        // BUG 3: If caption arrived later for the same handle, update stored key without counting
+        // If caption arrived later for the same handle, update stored key without counting
         if (tryRefineLateCaptionForSameHandle(currentIdentity, now, waitMs = currentYtPendingWaitMs(now))) {
             return
         }
 
-        // If polling is already active, let the 100ms Handler loop resolve it deterministically
+        // If polling is already active, processYtPendingSnapshot handles it on this tick
         if (ytPendingCount) return
 
         // If a new identity appeared without a prior scroll event, start 100ms polling now
@@ -2877,16 +3066,11 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    // =========================================================================
-    // BUG 1: 100ms HANDLER POLLING LOOP FOR PENDING YOUTUBE SHORTS
-    // =========================================================================
-
     private fun startYtPendingCycle(
         reason: String,
         now: Long,
         seedIdentity: YtShortIdentity? = null
     ) {
-        ytPollHandler.removeCallbacks(ytPendingPollRunnable)
         ytPendingCount = true
         ytPendingStartedAtMs = now
         ytPendingReason = reason
@@ -2897,11 +3081,9 @@ class ScrollAccessibilityService : AccessibilityService() {
             ytStableIdentity = null
             ytStableSinceMs = 0L
         }
-        ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
     }
 
     private fun stopYtPendingCycle() {
-        ytPollHandler.removeCallbacks(ytPendingPollRunnable)
         ytPendingCount = false
         ytPendingStartedAtMs = 0L
         ytPendingReason = ""
@@ -2918,162 +3100,109 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Polls top application window every 100ms while pendingCount == true, independent of accessibility events.
-     * - Keeps polling on transition frames (empty identity / transient right-column failure) without changing state (BUG 4).
+     * Evaluates a YouTube Shorts snapshot while pendingCount == true (driven at 100ms by detection loop).
+     * - Keeps polling on transition frames (empty identity / transient right-column failure) without changing state.
      * - Requires non-empty identity to remain continuously same for 300ms (stableMs >= 300) before counting.
      * - Times out cleanly at 2000ms with "yt skipped: identity timeout" if identity stays empty.
      */
-    private fun pollYtPendingIdentity() {
+    private fun processYtPendingSnapshot(snapshot: YtShortsLayoutSnapshot, now: Long) {
         if (!ytPendingCount || ytShortsState != ReelsState.ACTIVE) {
             stopYtPendingCycle()
             return
         }
 
-        val now = System.currentTimeMillis()
         val waitMs = currentYtPendingWaitMs(now)
 
-        val topWindow = getTopApplicationWindow()
-        if (topWindow == null) {
+        // If layout matched on this poll, clear any transient missing timer
+        if (snapshot.isShortsLayout) {
+            ytMissingSinceMs = null
+        }
+
+        val identity = snapshot.identity
+
+        // Case 1: Settled identity is still empty (e.g. mid-swipe transition frame) -> keep polling up to 2000ms
+        if (identity.isEmpty) {
+            ytStableIdentity = null
+            ytStableSinceMs = 0L
             if (waitMs >= YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
                 logReelCount(
-                    "yt skipped: identity timeout (null root) | handle=none | caption=dropped | topFrac=n/a (stableMs=0, waitMs=$waitMs)"
+                    "yt skipped: identity timeout | handle=none | caption=dropped | topFrac=n/a (stableMs=0, waitMs=$waitMs)"
                 )
                 stopYtPendingCycle()
-            } else {
-                ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
             }
             return
         }
 
-        val liveRoot = topWindow.root
-        try {
-            val rootPkg = topWindow.packageName
-            if (!rootPkg.contains("youtube", ignoreCase = true)) {
-                if (waitMs >= YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
-                    logReelCount(
-                        "yt skipped: identity timeout (pkg=$rootPkg) | handle=none | caption=dropped | topFrac=n/a (stableMs=0, waitMs=$waitMs)"
-                    )
-                    stopYtPendingCycle()
-                } else {
-                    ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
-                }
-                return
+        // Case 2: Late caption arrived for the same handle -> refine stored key, do NOT count as new reel
+        if (tryRefineLateCaptionForSameHandle(identity, now, waitMs = waitMs)) {
+            return
+        }
+
+        // Case 3: Identity is already in last 3 counted identities
+        if (isDuplicateInRecentYtIdentities(identity)) {
+            ytStableIdentity = null
+            ytStableSinceMs = 0L
+            val waitingForNewSwipeReel = ytPendingReason.startsWith("scroll_hint")
+            if (!(waitingForNewSwipeReel && waitMs < YouTubeShortsConfig.PENDING_MAX_WAIT_MS)) {
+                logReelCount(
+                    "yt skipped: duplicate in last ${YouTubeShortsConfig.RECENT_IDENTITY_HISTORY_SIZE} identities | handle=${identity.channel} | caption=${identity.captionStatusLabel()} | key=${identity.normalizedKey()} | topFrac=${identity.formatTopFrac()} (stableMs=0, waitMs=$waitMs)"
+                )
+                stopYtPendingCycle()
             }
+            return
+        }
 
-            val (w, h) = getScreenDimensions()
-            val snapshot = YouTubeShortsDetector.evaluate(liveRoot, w, h)
-
-            // If layout matched on this poll, clear any transient missing timer (BUG 4)
-            if (snapshot.isShortsLayout) {
-                ytMissingSinceMs = null
-                ytPendingInactiveJob?.cancel()
-                ytPendingInactiveJob = null
-            }
-
-            val identity = snapshot.identity
-
-            // Case 1: Settled identity is still empty (e.g. mid-swipe transition frame) -> keep polling up to 2000ms
-            if (identity.isEmpty) {
-                ytStableIdentity = null
-                ytStableSinceMs = 0L
-                if (waitMs >= YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
-                    logReelCount(
-                        "yt skipped: identity timeout | handle=none | caption=dropped | topFrac=n/a (stableMs=0, waitMs=$waitMs)"
-                    )
-                    stopYtPendingCycle()
-                } else {
-                    ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
-                }
-                return
-            }
-
-            // Case 2: Late caption arrived for the same handle -> refine stored key, do NOT count as new reel (BUG 3)
-            if (tryRefineLateCaptionForSameHandle(identity, now, waitMs = waitMs)) {
-                return
-            }
-
-            // Case 3: Identity is already in last 3 counted identities
-            if (isDuplicateInRecentYtIdentities(identity)) {
-                ytStableIdentity = null
-                ytStableSinceMs = 0L
-                val waitingForNewSwipeReel = ytPendingReason.startsWith("scroll_hint")
-                if (waitingForNewSwipeReel && waitMs < YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
-                    // Old Short is still sliding out after swipe -> keep polling until new Short settles
-                    ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
-                } else {
-                    logReelCount(
-                        "yt skipped: duplicate in last ${YouTubeShortsConfig.RECENT_IDENTITY_HISTORY_SIZE} identities | handle=${identity.channel} | caption=${identity.captionStatusLabel()} | key=${identity.normalizedKey()} | topFrac=${identity.formatTopFrac()} (stableMs=0, waitMs=$waitMs)"
-                    )
-                    stopYtPendingCycle()
-                }
-                return
-            }
-
-            // Case 4: New non-empty settled identity -> track continuous 300ms stability
-            val prevStable = ytStableIdentity
-            if (prevStable != null && prevStable.channel == identity.channel) {
-                // Same handle stayed settled; preserve ytStableSinceMs and upgrade caption if it arrived
-                ytStableIdentity = if (identity.titlePart.isNotEmpty() || prevStable.titlePart.isEmpty()) {
-                    identity
-                } else {
-                    prevStable.copy(handleTopFrac = identity.handleTopFrac ?: prevStable.handleTopFrac)
-                }
+        // Case 4: New non-empty settled identity -> track continuous 300ms stability
+        val prevStable = ytStableIdentity
+        if (prevStable != null && prevStable.channel == identity.channel) {
+            // Same handle stayed settled; preserve ytStableSinceMs and upgrade caption if it arrived
+            ytStableIdentity = if (identity.titlePart.isNotEmpty() || prevStable.titlePart.isEmpty()) {
+                identity
             } else {
-                ytStableIdentity = identity
-                ytStableSinceMs = now
+                prevStable.copy(handleTopFrac = identity.handleTopFrac ?: prevStable.handleTopFrac)
             }
+        } else {
+            ytStableIdentity = identity
+            ytStableSinceMs = now
+        }
 
-            val stableId = ytStableIdentity ?: identity
-            val stableMs = if (ytStableSinceMs > 0L) (now - ytStableSinceMs).coerceAtLeast(0L) else 0L
+        val stableId = ytStableIdentity ?: identity
+        val stableMs = if (ytStableSinceMs > 0L) (now - ytStableSinceMs).coerceAtLeast(0L) else 0L
 
-            if (stableMs >= YouTubeShortsConfig.IDENTITY_STABILITY_MS) {
-                val elapsedSinceLastCount = now - lastYtCountTimeMs
-                if (lastYtCountTimeMs > 0L &&
-                    elapsedSinceLastCount < YouTubeShortsConfig.COUNT_COOLDOWN_MS &&
-                    waitMs < YouTubeShortsConfig.PENDING_MAX_WAIT_MS
-                ) {
-                    // Still in 700ms cooldown; retry on next 100ms tick instead of dropping the count
-                    ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
-                    return
-                }
+        if (stableMs >= YouTubeShortsConfig.IDENTITY_STABILITY_MS) {
+            val elapsedSinceLastCount = now - lastYtCountTimeMs
+            if (lastYtCountTimeMs > 0L &&
+                elapsedSinceLastCount < YouTubeShortsConfig.COUNT_COOLDOWN_MS &&
+                waitMs < YouTubeShortsConfig.PENDING_MAX_WAIT_MS
+            ) {
+                // Still in 700ms cooldown; retry on next 100ms tick instead of dropping the count
+                return
+            }
+            commitYtShortCount(
+                identity = stableId,
+                stableMs = stableMs,
+                waitMs = waitMs,
+                triggerReason = ytPendingReason.ifEmpty { "identity_change" }
+            )
+        } else if (waitMs >= YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
+            if (stableMs >= YouTubeShortsConfig.POLL_INTERVAL_MS) {
                 commitYtShortCount(
                     identity = stableId,
                     stableMs = stableMs,
                     waitMs = waitMs,
-                    triggerReason = ytPendingReason.ifEmpty { "identity_change" }
+                    triggerReason = "pending_timeout_fallback"
                 )
-            } else if (waitMs >= YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
-                if (stableMs >= YouTubeShortsConfig.POLL_INTERVAL_MS) {
-                    commitYtShortCount(
-                        identity = stableId,
-                        stableMs = stableMs,
-                        waitMs = waitMs,
-                        triggerReason = "pending_timeout_fallback"
-                    )
-                } else {
-                    logReelCount(
-                        "yt skipped: identity timeout (unstable) | handle=${stableId.channel} | caption=${stableId.captionStatusLabel()} | topFrac=${stableId.formatTopFrac()} (stableMs=$stableMs, waitMs=$waitMs)"
-                    )
-                    stopYtPendingCycle()
-                }
             } else {
-                ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error in YouTube Shorts 100ms poll", e)
-            if (waitMs >= YouTubeShortsConfig.PENDING_MAX_WAIT_MS) {
-                logReelCount("yt skipped: identity timeout (poll error) (stableMs=0, waitMs=$waitMs)")
+                logReelCount(
+                    "yt skipped: identity timeout (unstable) | handle=${stableId.channel} | caption=${stableId.captionStatusLabel()} | topFrac=${stableId.formatTopFrac()} (stableMs=$stableMs, waitMs=$waitMs)"
+                )
                 stopYtPendingCycle()
-            } else {
-                ytPollHandler.postDelayed(ytPendingPollRunnable, YouTubeShortsConfig.POLL_INTERVAL_MS)
             }
-        } finally {
-            safeRecycle(liveRoot)
         }
     }
 
     /**
-     * BUG 3: If caption arrives late (or updates) while handle is unchanged from the last counted reel,
+     * If caption arrives late (or updates) while handle is unchanged from the last counted reel,
      * update the stored key WITHOUT counting as a new reel.
      */
     private fun tryRefineLateCaptionForSameHandle(
@@ -3154,10 +3283,6 @@ class ScrollAccessibilityService : AccessibilityService() {
         preserveLastCountedIdentity: Boolean,
         reason: String = "reset"
     ) {
-        ytPendingActiveJob?.cancel()
-        ytPendingActiveJob = null
-        ytPendingInactiveJob?.cancel()
-        ytPendingInactiveJob = null
         stopYtPendingCycle()
         ytPresentSinceMs = null
         ytMissingSinceMs = null
@@ -3165,7 +3290,6 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (ytShortsState != ReelsState.INACTIVE) {
             ytShortsState = ReelsState.INACTIVE
             updateYtShortsActive(false)
-            // BUG 2: Never drop ACTIVE -> INACTIVE silently; always log the reason
             logReelCount("yt state ACTIVE -> INACTIVE ($reason)")
         }
         if (!preserveLastCountedIdentity) {
@@ -3327,409 +3451,158 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     // =========================================================================
-    // FACEBOOK REELS — GEOMETRY STATE MACHINE, FREEZE & 100ms BACKGROUND POLL
-    // (com.facebook.katana & com.facebook.lite ONLY; isolated on HandlerThread)
+    // FACEBOOK REELS — GEOMETRY STATE MACHINE, FREEZE & UNIFIED 100ms POLL
+    // (com.facebook.katana & com.facebook.lite; scanned on detectDispatcher)
     // =========================================================================
 
-    private fun getOrStartFbWorkerHandler(): Handler? {
-        if (isServiceDestroyed) return null
-        synchronized(fbWorkerLock) {
-            if (isServiceDestroyed) return null
-            val existing = fbWorkerHandler
-            val thread = fbWorkerThread
-            if (existing != null && thread != null && thread.isAlive) {
-                return existing
-            }
-            val newThread = HandlerThread("FbReelsWorker", Process.THREAD_PRIORITY_BACKGROUND)
-            newThread.start()
-            val newHandler = Handler(newThread.looper)
-            fbWorkerThread = newThread
-            fbWorkerHandler = newHandler
-            return newHandler
-        }
-    }
-
-    private fun shutdownFbWorker() {
-        synchronized(fbWorkerLock) {
-            val handler = fbWorkerHandler
-            handler?.removeCallbacksAndMessages(null)
-            fbPendingEventEvalRunnable = null
-            fbWorkerHandler = null
-            fbWorkerThread?.quitSafely()
-            fbWorkerThread = null
-        }
-        fbInForeground = false
-        fbReelsState = ReelsState.INACTIVE
-        updateFbReelsActive(false)
-        resetFbOverlayTrackingOnWorker()
-    }
-
-    private fun handleFacebookAccessibilityEvent(event: AccessibilityEvent, packageName: String) {
-        val now = System.currentTimeMillis()
-        val eventType = event.eventType
-        val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
-        val isHighPriority = isScrollEvent ||
-            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            (eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED && hasAnyVisibleOverlay())
-
-        // Requirement 6: 100ms throttle on non-scroll/non-window-state content bursts
-        if (!isHighPriority && now - lastFbTreeScanTimeMs < FacebookReelsConfig.TREE_SCAN_MIN_INTERVAL_MS) {
-            return
-        }
-        lastFbTreeScanTimeMs = now
-
-        val sourceLabel = if (isScrollEvent) {
-            val src = try { event.source } catch (_: Exception) { null }
-            try {
-                val srcId = try { src?.viewIdResourceName } catch (_: Exception) { null }
-                val srcCls = try { src?.className?.toString() } catch (_: Exception) { null }
-                srcId?.substringAfterLast("/") ?: srcCls?.substringAfterLast(".") ?: "unknown"
-            } finally {
-                safeRecycle(src)
-            }
-        } else {
-            ""
-        }
-
-        val worker = getOrStartFbWorkerHandler() ?: return
-        if (isScrollEvent) {
-            worker.post {
-                processFbEventOnWorker(
-                    eventType = eventType,
-                    sourceLabel = sourceLabel,
-                    packageName = packageName,
-                    eventTimeMs = now
-                )
-            }
-        } else {
-            // Coalesce bursty content events so background worker stays responsive
-            fbPendingEventEvalRunnable?.let { worker.removeCallbacks(it) }
-            val task = Runnable {
-                processFbEventOnWorker(
-                    eventType = eventType,
-                    sourceLabel = sourceLabel,
-                    packageName = packageName,
-                    eventTimeMs = System.currentTimeMillis()
-                )
-            }
-            fbPendingEventEvalRunnable = task
-            worker.post(task)
-        }
-    }
-
-    private fun processFbEventOnWorker(
-        eventType: Int,
-        sourceLabel: String,
-        packageName: String,
-        eventTimeMs: Long
-    ) {
-        if (!fbInForeground || isServiceDestroyed) return
-
-        val now = System.currentTimeMillis()
-        val isScrollEvent = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
-        fbActivePackageName = packageName
-
-        // Requirement 3: Scroll events are ONLY a "check again soon" hint, never the counting trigger
-        // and never reset state to INACTIVE. Ignored while frozen (comments/share sheet open).
-        if (isScrollEvent && fbReelsState == ReelsState.ACTIVE) {
-            if (fbIsFrozen) {
-                logReelCount("fb scroll ignored: state FROZEN (comments/share sheet open)")
-            } else {
-                fbMissingSinceMs = null
-                fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
-                updateLastScrollTime()
-                startFbPendingCycleOnWorker(
-                    reason = "scroll_hint(src=$sourceLabel)",
-                    now = now,
-                    seedIdentity = null
-                )
-                logReelCount("fb scroll hint: src=$sourceLabel -> pendingCount=true (100ms poll)")
-                checkFbDailyLimitIfNeeded(packageName)
-            }
-        }
-
-        val topWindow = getTopApplicationWindow()
-        if (topWindow == null) {
-            updateFbOverlayOnSnapshotOnWorker(
-                isMatched = false,
-                isScrollEvent = isScrollEvent,
-                hasLargePlayerContainer = false,
-                packageName = packageName,
-                debugMetrics = "",
-                missReason = "null topApplicationWindow",
-                now = now
-            )
-            if (!isScrollEvent && fbReelsState == ReelsState.ACTIVE && !fbIsFrozen) {
-                scheduleFbInactiveIfMissingOnWorker(now, "null topApplicationWindow")
-            }
-            return
-        }
-
-        val liveRoot = topWindow.root
-        try {
-            val rootPkg = topWindow.packageName
-            val effectivePkg = if (FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
-                rootPkg
-            } else if (rootPkg.isEmpty()) {
-                packageName
-            } else {
-                // Non-Facebook top window; do not misclassify as missing Reels
-                return
-            }
-
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = FacebookReelsDetector.evaluate(liveRoot, screenW, screenH, effectivePkg)
-
-            // Optional continuous TreeDump when toggle is ON
-            maybeTriggerFacebookTreeDump(liveRoot, snapshot)
-
-            // Separate overlay visibility tracker (300ms stable show; immediate hide on miss)
-            val isFbOverlayMatched = !snapshot.isSheetFrozen &&
-                    snapshot.isReelsLayout &&
-                    snapshot.excludedScreenReason.isEmpty() &&
-                    snapshot.selectedNonReelsTab.isEmpty()
-            val hasLargePlayerContainer = !snapshot.isSheetFrozen &&
-                    snapshot.excludedScreenReason.isEmpty() &&
-                    snapshot.selectedNonReelsTab.isEmpty() &&
-                    snapshot.hasFullScreenContainer
-            val metrics = snapshot.overlayDebugMetrics()
-
-            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !isFbOverlayMatched) {
-                fbOverlayPresentSinceMs = null
-                fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
-                serviceScope.launch {
-                    hideOverlayForPlatform(
-                        platform = SocialPlatform.FACEBOOK,
-                        reason = "window changed (${snapshot.debugReason})",
-                        packageName = effectivePkg,
-                        debugMetrics = metrics
-                    )
-                }
-            } else {
-                updateFbOverlayOnSnapshotOnWorker(
-                    isMatched = isFbOverlayMatched,
-                    isScrollEvent = isScrollEvent,
-                    hasLargePlayerContainer = hasLargePlayerContainer,
-                    packageName = effectivePkg,
-                    debugMetrics = metrics,
-                    missReason = snapshot.debugReason,
-                    now = now
-                )
-            }
-
-            // Requirement 2: FREEZE state when comments panel, share sheet, or bottom sheet is open
-            if (snapshot.isSheetFrozen) {
-                if (fbReelsState == ReelsState.ACTIVE) {
-                    enterFbFrozenStateOnWorker(snapshot.freezeReason)
-                } else {
-                    fbPresentSinceMs = null
-                    fbWorkerHandler?.removeCallbacks(fbActiveCheckRunnable)
-                }
-                return
-            } else if (fbIsFrozen) {
-                fbIsFrozen = false
-                logReelCount("fb state UNFROZEN -> ACTIVE (sheet closed)")
-            }
-
-            if (snapshot.isReelsLayout) {
-                fbMissingSinceMs = null
-                fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
-
-                if (fbReelsState == ReelsState.INACTIVE) {
-                    if (fbPresentSinceMs == null) {
-                        fbPresentSinceMs = now
-                        fbWorkerHandler?.removeCallbacks(fbActiveCheckRunnable)
-                        fbWorkerHandler?.postDelayed(fbActiveCheckRunnable, FacebookReelsConfig.ACTIVE_DEBOUNCE_MS)
-                    } else if (now - fbPresentSinceMs!! >= FacebookReelsConfig.ACTIVE_DEBOUNCE_MS) {
-                        fbWorkerHandler?.removeCallbacks(fbActiveCheckRunnable)
-                        transitionFbToActiveOnWorker(snapshot, now)
-                    }
-                } else {
-                    // Already ACTIVE
-                    if (snapshot.isAd) {
-                        if (fbPendingCount) {
-                            val waitMs = now - fbPendingStartedAtMs
-                            logReelCount("fb skipped: ad reel (exact match='${snapshot.adMatchedLabel}') | author=${snapshot.identity.author.ifEmpty { "none" }} | waitMs=$waitMs")
-                            stopFbPendingCycleOnWorker()
-                        }
-                        return
-                    }
-
-                    val identity = snapshot.identity
-                    if (snapshot.hasFullScreenContainer &&
-                        snapshot.rightColumn.hasCoreActionRoles &&
-                        identity.hasValidAuthor &&
-                        !fbPendingCount
-                    ) {
-                        if (tryRefineLateFbCaptionOnWorker(identity, now)) {
-                            logReelCount("fb skipped: late caption within 1s (key updated='${identity.normalizedKey()}')")
-                        } else if (!isInRecentFbIdentitiesOnWorker(identity)) {
-                            startFbPendingCycleOnWorker(
-                                reason = "identity_change",
-                                now = now,
-                                seedIdentity = identity
-                            )
-                        }
-                    }
-                }
-            } else {
-                // Layout not matched as Facebook Reels
-                fbPresentSinceMs = null
-                fbWorkerHandler?.removeCallbacks(fbActiveCheckRunnable)
-
-                if (now - lastFbNonReelsReasonLogTimeMs >= FacebookReelsConfig.NON_REELS_LOG_THROTTLE_MS) {
-                    lastFbNonReelsReasonLogTimeMs = now
-                    logReelCount(
-                        "fb layout not Reels (${snapshot.profileName}): ${snapshot.debugReason} " +
-                            "(nodes=${snapshot.nodesVisited}, rightCandidates=${snapshot.rightColumn.rawCandidateCount}, " +
-                            "aligned=${snapshot.rightColumn.alignedNodesBottomToTop.size})"
-                    )
-                }
-
-                // Never trigger INACTIVE transition from a scroll/swipe transition frame
-                if (!isScrollEvent && fbReelsState == ReelsState.ACTIVE) {
-                    scheduleFbInactiveIfMissingOnWorker(now, snapshot.debugReason)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error processing Facebook Reels accessibility tree", e)
-        } finally {
-            safeRecycle(liveRoot)
-        }
-    }
-
-    private fun updateFbOverlayOnSnapshotOnWorker(
-        isMatched: Boolean,
-        isScrollEvent: Boolean,
-        hasLargePlayerContainer: Boolean,
-        packageName: String,
-        debugMetrics: String,
-        missReason: String,
+    private fun processFacebookSnapshotOnMain(
+        snapshot: FbReelsLayoutSnapshot,
+        scrollEvents: List<ScrollEventData>,
+        isWindowStateChanged: Boolean,
+        effectivePkg: String,
         now: Long
     ) {
-        if (isMatched) {
-            if (_overlayFbReelsActive.value) {
-                fbOverlayPresentSinceMs = null
-                return
+        val isScrollEvent = scrollEvents.isNotEmpty()
+        for (scroll in scrollEvents) {
+            handleFacebookScrollHintData(scroll, effectivePkg, now)
+        }
+
+        // Separate overlay visibility tracker (300ms stable show; immediate hide on miss)
+        val isFbOverlayMatched = !snapshot.isSheetFrozen &&
+            snapshot.isReelsLayout &&
+            snapshot.excludedScreenReason.isEmpty() &&
+            snapshot.selectedNonReelsTab.isEmpty()
+        val hasLargePlayerContainer = !snapshot.isSheetFrozen &&
+            snapshot.excludedScreenReason.isEmpty() &&
+            snapshot.selectedNonReelsTab.isEmpty() &&
+            snapshot.hasFullScreenContainer
+        val metrics = snapshot.overlayDebugMetrics()
+
+        if (isWindowStateChanged && !isFbOverlayMatched) {
+            hideOverlayForPlatform(
+                platform = SocialPlatform.FACEBOOK,
+                reason = "window changed (${snapshot.debugReason})",
+                packageName = effectivePkg,
+                debugMetrics = metrics
+            )
+        } else {
+            updateFbOverlayOnSnapshot(
+                isMatched = isFbOverlayMatched,
+                isScrollEvent = isScrollEvent,
+                hasLargePlayerContainer = hasLargePlayerContainer,
+                packageName = effectivePkg,
+                debugMetrics = metrics,
+                missReason = snapshot.debugReason,
+                now = now
+            )
+        }
+
+        // FREEZE state when comments panel, share sheet, or bottom sheet is open
+        if (snapshot.isSheetFrozen) {
+            if (fbReelsState == ReelsState.ACTIVE) {
+                enterFbFrozenState(snapshot.freezeReason)
+            } else {
+                fbPresentSinceMs = null
             }
-            if (platformOf(packageName) != SocialPlatform.FACEBOOK) {
-                fbOverlayPresentSinceMs = null
-                return
-            }
-            val presentSince = fbOverlayPresentSinceMs
-            if (presentSince == null) {
-                fbOverlayPresentSinceMs = now
-                fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
-                fbWorkerHandler?.postDelayed(fbOverlayShowRunnable, OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS)
-            } else if (now - presentSince >= OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
-                fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
-                fbOverlayPresentSinceMs = null
-                val topPkg = getTopApplicationPackageName()
-                if (platformOf(topPkg) == SocialPlatform.FACEBOOK) {
-                    serviceScope.launch {
-                        showOverlayFromStableDetector(SocialPlatform.FACEBOOK, topPkg, debugMetrics)
+            return
+        } else if (fbIsFrozen) {
+            fbIsFrozen = false
+            logReelCount("fb state UNFROZEN -> ACTIVE (sheet closed)")
+        }
+
+        if (snapshot.isReelsLayout) {
+            fbMissingSinceMs = null
+
+            if (fbReelsState == ReelsState.INACTIVE) {
+                val presentSince = fbPresentSinceMs
+                if (presentSince == null) {
+                    fbPresentSinceMs = now
+                } else if (now - presentSince >= FacebookReelsConfig.ACTIVE_DEBOUNCE_MS) {
+                    transitionFbToActive(snapshot, now)
+                }
+            } else {
+                // Already ACTIVE
+                if (snapshot.isAd) {
+                    if (fbPendingCount) {
+                        val waitMs = now - fbPendingStartedAtMs
+                        logReelCount(
+                            "fb skipped: ad reel (exact match='${snapshot.adMatchedLabel}') | author=${snapshot.identity.author.ifEmpty { "none" }} | waitMs=$waitMs"
+                        )
+                        stopFbPendingCycle()
+                    }
+                    return
+                }
+
+                val identity = snapshot.identity
+                if (snapshot.hasFullScreenContainer &&
+                    snapshot.rightColumn.hasCoreActionRoles &&
+                    identity.hasValidAuthor &&
+                    !fbPendingCount
+                ) {
+                    if (tryRefineLateFbCaption(identity, now)) {
+                        logReelCount("fb skipped: late caption within 1s (key updated='${identity.normalizedKey()}')")
+                    } else if (!isInRecentFbIdentities(identity)) {
+                        startFbPendingCycle(
+                            reason = "identity_change",
+                            now = now,
+                            seedIdentity = identity
+                        )
                     }
                 }
             }
         } else {
-            fbOverlayPresentSinceMs = null
-            fbWorkerHandler?.removeCallbacks(fbOverlayShowRunnable)
-            if (_overlayFbReelsActive.value) {
-                // Ignore a single mid-swipe frame ONLY while scrolling inside a full-screen Reels container
-                if (isScrollEvent && hasLargePlayerContainer) return
-                serviceScope.launch {
-                    hideOverlayForPlatform(
-                        platform = SocialPlatform.FACEBOOK,
-                        reason = missReason,
-                        packageName = packageName,
-                        debugMetrics = debugMetrics
-                    )
-                }
+            // Layout not matched as Facebook Reels
+            fbPresentSinceMs = null
+
+            if (now - lastFbNonReelsReasonLogTimeMs >= FacebookReelsConfig.NON_REELS_LOG_THROTTLE_MS) {
+                lastFbNonReelsReasonLogTimeMs = now
+                logReelCount(
+                    "fb layout not Reels (${snapshot.profileName}): ${snapshot.debugReason} " +
+                        "(nodes=${snapshot.nodesVisited}, rightCandidates=${snapshot.rightColumn.rawCandidateCount}, " +
+                        "aligned=${snapshot.rightColumn.alignedNodesBottomToTop.size})"
+                )
             }
+
+            // Never trigger INACTIVE transition from a scroll/swipe transition frame
+            if (!isScrollEvent && fbReelsState == ReelsState.ACTIVE) {
+                scheduleFbInactiveIfMissing(now, snapshot.debugReason)
+            }
+        }
+
+        if (fbPendingCount && fbReelsState == ReelsState.ACTIVE && !fbIsFrozen) {
+            processFbPendingSnapshot(snapshot, effectivePkg, now)
         }
     }
 
-    private fun verifyFbOverlayShowOnWorker() {
-        if (!fbInForeground || isServiceDestroyed || _overlayFbReelsActive.value) return
-        val presentSince = fbOverlayPresentSinceMs ?: return
-        val now = System.currentTimeMillis()
-        if (now - presentSince < OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS) {
-            val remaining = OverlayPlayerConfig.OVERLAY_SHOW_STABLE_MS - (now - presentSince)
-            fbWorkerHandler?.postDelayed(fbOverlayShowRunnable, remaining.coerceAtLeast(25L))
+    private fun handleFacebookScrollHintData(
+        scroll: ScrollEventData,
+        packageName: String,
+        now: Long
+    ) {
+        if (fbReelsState != ReelsState.ACTIVE) return
+        val sourceLabel = scroll.sourceViewId.substringAfterLast("/")
+            .ifEmpty { scroll.sourceClass.substringAfterLast(".").ifEmpty { "unknown" } }
+        if (fbIsFrozen) {
+            logReelCount("fb scroll ignored: state FROZEN (comments/share sheet open)")
             return
         }
-        val topWindow = getTopApplicationWindow() ?: run {
-            fbOverlayPresentSinceMs = null
-            return
-        }
-        val liveRoot = topWindow.root
-        try {
-            val rootPkg = topWindow.packageName
-            if (!FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
-                fbOverlayPresentSinceMs = null
-                return
-            }
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = FacebookReelsDetector.evaluate(liveRoot, screenW, screenH, rootPkg)
-            if (!snapshot.isSheetFrozen &&
-                snapshot.isReelsLayout &&
-                snapshot.excludedScreenReason.isEmpty() &&
-                snapshot.selectedNonReelsTab.isEmpty()
-            ) {
-                fbOverlayPresentSinceMs = null
-                val metrics = snapshot.overlayDebugMetrics()
-                serviceScope.launch {
-                    showOverlayFromStableDetector(SocialPlatform.FACEBOOK, rootPkg, metrics)
-                }
-            } else {
-                fbOverlayPresentSinceMs = null
-            }
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error verifying Facebook overlay show stability", e)
-        } finally {
-            safeRecycle(liveRoot)
-        }
+        fbMissingSinceMs = null
+        updateLastScrollTime()
+        startFbPendingCycle(
+            reason = "scroll_hint(src=$sourceLabel)",
+            now = now,
+            seedIdentity = null
+        )
+        logReelCount("fb scroll hint: src=$sourceLabel -> pendingCount=true (100ms poll)")
+        checkFbDailyLimitIfNeeded(packageName)
     }
 
-    private fun verifyFbActiveDebounceOnWorker() {
-        if (!fbInForeground || isServiceDestroyed || fbReelsState == ReelsState.ACTIVE) return
-        val presentSince = fbPresentSinceMs ?: return
-        val now = System.currentTimeMillis()
-        if (now - presentSince < FacebookReelsConfig.ACTIVE_DEBOUNCE_MS) {
-            val remaining = FacebookReelsConfig.ACTIVE_DEBOUNCE_MS - (now - presentSince)
-            fbWorkerHandler?.postDelayed(fbActiveCheckRunnable, remaining.coerceAtLeast(25L))
-            return
-        }
-
-        val topWindow = getTopApplicationWindow() ?: return
-        val liveRoot = topWindow.root
-        try {
-            val rootPkg = topWindow.packageName
-            if (!FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
-                fbPresentSinceMs = null
-                return
-            }
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = FacebookReelsDetector.evaluate(liveRoot, screenW, screenH, rootPkg)
-            if (!snapshot.isSheetFrozen && snapshot.isReelsLayout) {
-                transitionFbToActiveOnWorker(snapshot, now)
-            } else {
-                fbPresentSinceMs = null
-            }
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error verifying Facebook Reels ACTIVE debounce", e)
-        } finally {
-            safeRecycle(liveRoot)
-        }
-    }
-
-    private fun transitionFbToActiveOnWorker(snapshot: FbReelsLayoutSnapshot, now: Long) {
+    private fun transitionFbToActive(snapshot: FbReelsLayoutSnapshot, now: Long) {
         if (fbReelsState == ReelsState.ACTIVE) return
         fbReelsState = ReelsState.ACTIVE
         fbIsFrozen = false
         fbPresentSinceMs = null
         fbMissingSinceMs = null
-        fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
         updateFbReelsActive(true)
         updateLastScrollTime()
 
@@ -3749,7 +3622,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         } else {
             null
         }
-        startFbPendingCycleOnWorker(
+        startFbPendingCycle(
             reason = "INACTIVE->ACTIVE",
             now = now,
             seedIdentity = seed
@@ -3761,101 +3634,41 @@ class ScrollAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun scheduleFbInactiveIfMissingOnWorker(now: Long, reason: String) {
+    private fun scheduleFbInactiveIfMissing(now: Long, reason: String) {
         if (fbReelsState != ReelsState.ACTIVE || fbIsFrozen) return
-        if (fbMissingSinceMs == null) {
-            // FIX 4: Never change state on a single-frame "too few candidates" flicker.
-            // Re-verify every 250ms and only transition to INACTIVE if continuously missing >= 1000ms.
+        val missingSince = fbMissingSinceMs
+        if (missingSince == null) {
             fbMissingSinceMs = now
-            fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
-            fbWorkerHandler?.postDelayed(fbInactiveCheckRunnable, 250L)
-        } else if (now - fbMissingSinceMs!! >= FacebookReelsConfig.INACTIVE_DEBOUNCE_MS) {
-            fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
-            transitionFbToInactiveOnWorker("missing >= 1000ms ($reason)")
+        } else if (now - missingSince >= FacebookReelsConfig.INACTIVE_DEBOUNCE_MS) {
+            transitionFbToInactive("missing >= 1000ms ($reason)")
         }
     }
 
-    private fun verifyFbInactiveDebounceOnWorker() {
-        if (!fbInForeground || isServiceDestroyed || fbReelsState != ReelsState.ACTIVE || fbIsFrozen) return
-        val missingSince = fbMissingSinceMs ?: return
-        val now = System.currentTimeMillis()
-        val elapsedMissingMs = now - missingSince
-
-        val topWindow = getTopApplicationWindow()
-        if (topWindow == null) {
-            if (elapsedMissingMs >= FacebookReelsConfig.INACTIVE_DEBOUNCE_MS) {
-                transitionFbToInactiveOnWorker("missing >= 1000ms (null topApplicationWindow)")
-            } else {
-                val nextDelay = (FacebookReelsConfig.INACTIVE_DEBOUNCE_MS - elapsedMissingMs).coerceIn(50L, 250L)
-                fbWorkerHandler?.postDelayed(fbInactiveCheckRunnable, nextDelay)
-            }
-            return
-        }
-
-        val liveRoot = topWindow.root
-        try {
-            val rootPkg = topWindow.packageName
-            if (rootPkg.isNotEmpty() && !FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
-                transitionFbToInactiveOnWorker("left Facebook (activeWindow=$rootPkg)")
-                return
-            }
-            val effectivePkg = rootPkg.ifEmpty { fbActivePackageName }
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = FacebookReelsDetector.evaluate(liveRoot, screenW, screenH, effectivePkg)
-
-            if (snapshot.isSheetFrozen) {
-                // Sheet opened — FREEZE instead of exiting to INACTIVE!
-                enterFbFrozenStateOnWorker(snapshot.freezeReason)
-                return
-            }
-            if (snapshot.isReelsLayout || snapshot.hasConfiguredReelId) {
-                // Recovered from single-frame flicker -> stay ACTIVE
-                fbMissingSinceMs = null
-                return
-            }
-            if (elapsedMissingMs >= FacebookReelsConfig.INACTIVE_DEBOUNCE_MS) {
-                transitionFbToInactiveOnWorker("missing >= 1000ms (${snapshot.debugReason})")
-            } else {
-                val nextDelay = (FacebookReelsConfig.INACTIVE_DEBOUNCE_MS - elapsedMissingMs).coerceIn(50L, 250L)
-                fbWorkerHandler?.postDelayed(fbInactiveCheckRunnable, nextDelay)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error verifying Facebook Reels INACTIVE debounce", e)
-        } finally {
-            safeRecycle(liveRoot)
-        }
-    }
-
-    private fun transitionFbToInactiveOnWorker(reason: String) {
+    private fun transitionFbToInactive(reason: String) {
         val wasActive = fbReelsState == ReelsState.ACTIVE
         fbReelsState = ReelsState.INACTIVE
         fbIsFrozen = false
         fbPresentSinceMs = null
         fbMissingSinceMs = null
-        fbWorkerHandler?.removeCallbacks(fbActiveCheckRunnable)
-        fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
-        stopFbPendingCycleOnWorker()
+        stopFbPendingCycle()
         updateFbReelsActive(false)
         if (_overlayFbReelsActive.value) {
-            serviceScope.launch {
-                hideOverlayForPlatform(
-                    platform = SocialPlatform.FACEBOOK,
-                    reason = "reels UI gone",
-                    packageName = fbActivePackageName
-                )
-            }
+            hideOverlayForPlatform(
+                platform = SocialPlatform.FACEBOOK,
+                reason = "reels UI gone",
+                packageName = fbActivePackageName
+            )
         }
         if (wasActive) {
             logReelCount("fb state ACTIVE -> INACTIVE ($reason)")
         }
     }
 
-    private fun enterFbFrozenStateOnWorker(freezeReason: String) {
+    private fun enterFbFrozenState(freezeReason: String) {
         fbMissingSinceMs = null
-        fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
         val wasPending = fbPendingCount
         val waitMs = if (wasPending) System.currentTimeMillis() - fbPendingStartedAtMs else 0L
-        stopFbPendingCycleOnWorker()
+        stopFbPendingCycle()
         if (!fbIsFrozen) {
             fbIsFrozen = true
             val pendingNote = if (wasPending) " | pending cancelled (waitMs=$waitMs)" else ""
@@ -3863,13 +3676,11 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun startFbPendingCycleOnWorker(
+    private fun startFbPendingCycle(
         reason: String,
         now: Long,
         seedIdentity: FbReelIdentity?
     ) {
-        // Cancel any previous pending poll and start a fresh 100ms polling cycle
-        fbWorkerHandler?.removeCallbacks(fbPendingPollRunnable)
         fbPendingCount = true
         fbPendingStartedAtMs = now
         fbPendingReason = reason
@@ -3880,11 +3691,9 @@ class ScrollAccessibilityService : AccessibilityService() {
             fbStableIdentity = null
             fbStableSinceMs = 0L
         }
-        fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
     }
 
-    private fun stopFbPendingCycleOnWorker() {
-        fbWorkerHandler?.removeCallbacks(fbPendingPollRunnable)
+    private fun stopFbPendingCycle() {
         fbPendingCount = false
         fbPendingStartedAtMs = 0L
         fbPendingReason = ""
@@ -3892,206 +3701,156 @@ class ScrollAccessibilityService : AccessibilityService() {
         fbStableSinceMs = 0L
     }
 
-    private fun pollFbPendingIdentityOnWorker() {
+    private fun processFbPendingSnapshot(
+        snapshot: FbReelsLayoutSnapshot,
+        effectivePkg: String,
+        now: Long
+    ) {
         if (!fbPendingCount || !fbInForeground || isServiceDestroyed || fbReelsState != ReelsState.ACTIVE || fbIsFrozen) {
-            stopFbPendingCycleOnWorker()
+            stopFbPendingCycle()
             return
         }
 
-        val now = System.currentTimeMillis()
         val waitMs = now - fbPendingStartedAtMs
 
-        val topWindow = getTopApplicationWindow()
-        if (topWindow == null) {
+        if (snapshot.isSheetFrozen) {
+            enterFbFrozenState(snapshot.freezeReason)
+            return
+        }
+
+        // Never count on Notifications, Search, or Profile screens
+        if (snapshot.excludedScreenReason.isNotEmpty()) {
+            logReelCount("fb skipped: excluded screen (${snapshot.excludedScreenReason}) (stableMs=0, waitMs=$waitMs)")
+            stopFbPendingCycle()
+            return
+        }
+
+        if (snapshot.isReelsLayout) {
+            fbMissingSinceMs = null
+        }
+
+        // Skip ads on exact match ("Sponsored" or "Ad" ONLY)
+        if (snapshot.isAd) {
+            logReelCount(
+                "fb skipped: ad reel (exact match='${snapshot.adMatchedLabel}') | " +
+                    "author=${snapshot.identity.author.ifEmpty { "none" }} | waitMs=$waitMs"
+            )
+            stopFbPendingCycle()
+            return
+        }
+
+        // Require isReelsLayout=true, hasFullScreen=true, and >= 3 core right-column roles
+        if (!snapshot.isReelsLayout ||
+            !snapshot.hasFullScreenContainer ||
+            !snapshot.rightColumn.hasCoreActionRoles
+        ) {
+            fbStableIdentity = null
+            fbStableSinceMs = 0L
             if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                logReelCount("fb skipped: identity timeout (null root) (stableMs=0, waitMs=$waitMs)")
-                stopFbPendingCycleOnWorker()
-            } else {
-                fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
+                val failReason = when {
+                    !snapshot.isReelsLayout -> "not Reels layout (${snapshot.debugReason})"
+                    !snapshot.hasFullScreenContainer -> "no full-screen container"
+                    else -> "missing Like/Comment/Share right-column roles (${snapshot.rightColumn.coreActionRoleCount}/3, order=${snapshot.rightColumn.detectedOrderLabel})"
+                }
+                logReelCount("fb skipped: $failReason (stableMs=0, waitMs=$waitMs)")
+                stopFbPendingCycle()
             }
             return
         }
 
-        val liveRoot = topWindow.root
-        try {
-            val rootPkg = topWindow.packageName
-            if (rootPkg.isNotEmpty() && !FacebookReelsConfig.isSupportedFacebookPackage(rootPkg)) {
-                if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                    logReelCount("fb skipped: identity timeout (non-Facebook root=$rootPkg) (stableMs=0, waitMs=$waitMs)")
-                    stopFbPendingCycleOnWorker()
-                } else {
-                    fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
-                }
-                return
-            }
-
-            val effectivePkg = rootPkg.ifEmpty { fbActivePackageName }
-            val (screenW, screenH) = getScreenDimensions()
-            val snapshot = FacebookReelsDetector.evaluate(liveRoot, screenW, screenH, effectivePkg)
-
-            if (snapshot.isSheetFrozen) {
-                enterFbFrozenStateOnWorker(snapshot.freezeReason)
-                return
-            }
-
-            // FIX 3: Never count on Notifications, Search, or Profile screens
-            if (snapshot.excludedScreenReason.isNotEmpty()) {
-                logReelCount("fb skipped: excluded screen (${snapshot.excludedScreenReason}) (stableMs=0, waitMs=$waitMs)")
-                stopFbPendingCycleOnWorker()
-                return
-            }
-
-            if (snapshot.isReelsLayout) {
-                fbMissingSinceMs = null
-                fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
-            }
-
-            // Requirement 5: Skip ads on exact match ("Sponsored" or "Ad" ONLY)
-            if (snapshot.isAd) {
-                logReelCount(
-                    "fb skipped: ad reel (exact match='${snapshot.adMatchedLabel}') | " +
-                        "author=${snapshot.identity.author.ifEmpty { "none" }} | waitMs=$waitMs"
-                )
-                stopFbPendingCycleOnWorker()
-                return
-            }
-
-            // FIX 3 & FIX 4: Require isReelsLayout=true, hasFullScreen=true, and >= 3 core right-column roles
-            // (Like + Comment + Share). Tolerate single-frame flickers until 2000ms timeout.
-            if (!snapshot.isReelsLayout ||
-                !snapshot.hasFullScreenContainer ||
-                !snapshot.rightColumn.hasCoreActionRoles
-            ) {
-                fbStableIdentity = null
-                fbStableSinceMs = 0L
-                if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                    val failReason = when {
-                        !snapshot.isReelsLayout -> "not Reels layout (${snapshot.debugReason})"
-                        !snapshot.hasFullScreenContainer -> "no full-screen container"
-                        else -> "missing Like/Comment/Share right-column roles (${snapshot.rightColumn.coreActionRoleCount}/3, order=${snapshot.rightColumn.detectedOrderLabel})"
-                    }
-                    logReelCount("fb skipped: $failReason (stableMs=0, waitMs=$waitMs)")
-                    stopFbPendingCycleOnWorker()
-                } else {
-                    fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
-                }
-                return
-            }
-
-            // FIX 1: Require valid author parsed strictly from patterns a > b > c > d
-            val identity = snapshot.identity
-            if (!identity.hasValidAuthor) {
-                fbStableIdentity = null
-                fbStableSinceMs = 0L
-                if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                    logReelCount(
-                        "fb skipped: no valid author | authorPattern=none | caption=${identity.captionStatusLabel()} | " +
-                            "coreRoles=${snapshot.rightColumn.coreActionRoleCount}/3 (stableMs=0, waitMs=$waitMs)"
-                    )
-                    stopFbPendingCycleOnWorker()
-                } else {
-                    fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
-                }
-                return
-            }
-
-            // FIX 2: Late caption arrival within 1s with same author updates key without counting
-            if (tryRefineLateFbCaptionOnWorker(identity, now)) {
-                logReelCount(
-                    "fb skipped: late caption for same author within 1s (key updated='${identity.normalizedKey()}') | " +
-                        "authorPattern=${identity.authorPattern} | waitMs=$waitMs"
-                )
-                stopFbPendingCycleOnWorker()
-                return
-            }
-
-            // Duplicate protection against last 3 counted identities
-            if (isInRecentFbIdentitiesOnWorker(identity)) {
-                if (fbPendingReason.startsWith("scroll_hint") && waitMs < FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                    // Old reel still settling out after swipe hint; keep polling for new reel
-                    fbStableIdentity = null
-                    fbStableSinceMs = 0L
-                    fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
-                    return
-                }
-                logReelCount(
-                    "fb skipped: duplicate in last ${FacebookReelsConfig.RECENT_IDENTITY_HISTORY_SIZE} identities | " +
-                        "author=${identity.author} | authorPattern=${identity.authorPattern} | " +
-                        "caption=${identity.captionStatusLabel()} | key=${identity.normalizedKey()} | " +
-                        "topFrac=${identity.formatTopFrac()} (waitMs=$waitMs)"
-                )
-                stopFbPendingCycleOnWorker()
-                return
-            }
-
-            // Track continuous 300ms identity stability
-            val currentStable = fbStableIdentity
-            if (currentStable == null || currentStable.normalizedKey() != identity.normalizedKey()) {
-                fbStableIdentity = identity
-                fbStableSinceMs = now
-                if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                    logReelCount(
-                        "fb skipped: identity timeout (kept changing) | author=${identity.author} | " +
-                            "authorPattern=${identity.authorPattern} | caption=${identity.captionStatusLabel()} | " +
-                            "key=${identity.normalizedKey()} | topFrac=${identity.formatTopFrac()} (stableMs=0, waitMs=$waitMs)"
-                    )
-                    stopFbPendingCycleOnWorker()
-                } else {
-                    fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
-                }
-                return
-            }
-
-            val stableMs = now - fbStableSinceMs
-            if (stableMs >= FacebookReelsConfig.IDENTITY_STABILITY_MS) {
-                val sinceLastCount = now - lastFbCountTimeMs
-                if (sinceLastCount < FacebookReelsConfig.COUNT_COOLDOWN_MS) {
-                    if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                        logReelCount(
-                            "fb skipped: cooldown (${sinceLastCount}ms < ${FacebookReelsConfig.COUNT_COOLDOWN_MS}ms) | " +
-                                "authorPattern=${identity.authorPattern} | key=${identity.normalizedKey()} " +
-                                "(stableMs=$stableMs, waitMs=$waitMs)"
-                        )
-                        stopFbPendingCycleOnWorker()
-                    } else {
-                        fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
-                    }
-                    return
-                }
-
-                commitFbReelCountOnWorker(
-                    identity = identity,
-                    coreActionRoleCount = snapshot.rightColumn.coreActionRoleCount,
-                    packageName = effectivePkg,
-                    now = now,
-                    stableMs = stableMs,
-                    waitMs = waitMs,
-                    reason = fbPendingReason
-                )
-            } else {
-                if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS + FacebookReelsConfig.IDENTITY_STABILITY_MS) {
-                    logReelCount(
-                        "fb skipped: stability timeout | authorPattern=${identity.authorPattern} | " +
-                            "key=${identity.normalizedKey()} (stableMs=$stableMs, waitMs=$waitMs)"
-                    )
-                    stopFbPendingCycleOnWorker()
-                } else {
-                    fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error polling Facebook Reels pending identity", e)
+        // Require valid author parsed strictly from patterns a > b > c > d
+        val identity = snapshot.identity
+        if (!identity.hasValidAuthor) {
+            fbStableIdentity = null
+            fbStableSinceMs = 0L
             if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
-                stopFbPendingCycleOnWorker()
-            } else {
-                fbWorkerHandler?.postDelayed(fbPendingPollRunnable, FacebookReelsConfig.POLL_INTERVAL_MS)
+                logReelCount(
+                    "fb skipped: no valid author | authorPattern=none | caption=${identity.captionStatusLabel()} | " +
+                        "coreRoles=${snapshot.rightColumn.coreActionRoleCount}/3 (stableMs=0, waitMs=$waitMs)"
+                )
+                stopFbPendingCycle()
             }
-        } finally {
-            safeRecycle(liveRoot)
+            return
+        }
+
+        // Late caption arrival within 1s with same author updates key without counting
+        if (tryRefineLateFbCaption(identity, now)) {
+            logReelCount(
+                "fb skipped: late caption for same author within 1s (key updated='${identity.normalizedKey()}') | " +
+                    "authorPattern=${identity.authorPattern} | waitMs=$waitMs"
+            )
+            stopFbPendingCycle()
+            return
+        }
+
+        // Duplicate protection against last 3 counted identities
+        if (isInRecentFbIdentities(identity)) {
+            if (fbPendingReason.startsWith("scroll_hint") && waitMs < FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
+                // Old reel still settling out after swipe hint; keep polling for new reel
+                fbStableIdentity = null
+                fbStableSinceMs = 0L
+                return
+            }
+            logReelCount(
+                "fb skipped: duplicate in last ${FacebookReelsConfig.RECENT_IDENTITY_HISTORY_SIZE} identities | " +
+                    "author=${identity.author} | authorPattern=${identity.authorPattern} | " +
+                    "caption=${identity.captionStatusLabel()} | key=${identity.normalizedKey()} | " +
+                    "topFrac=${identity.formatTopFrac()} (waitMs=$waitMs)"
+            )
+            stopFbPendingCycle()
+            return
+        }
+
+        // Track continuous 300ms identity stability
+        val currentStable = fbStableIdentity
+        if (currentStable == null || currentStable.normalizedKey() != identity.normalizedKey()) {
+            fbStableIdentity = identity
+            fbStableSinceMs = now
+            if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
+                logReelCount(
+                    "fb skipped: identity timeout (kept changing) | author=${identity.author} | " +
+                        "authorPattern=${identity.authorPattern} | caption=${identity.captionStatusLabel()} | " +
+                        "key=${identity.normalizedKey()} | topFrac=${identity.formatTopFrac()} (stableMs=0, waitMs=$waitMs)"
+                )
+                stopFbPendingCycle()
+            }
+            return
+        }
+
+        val stableMs = now - fbStableSinceMs
+        if (stableMs >= FacebookReelsConfig.IDENTITY_STABILITY_MS) {
+            val sinceLastCount = now - lastFbCountTimeMs
+            if (sinceLastCount < FacebookReelsConfig.COUNT_COOLDOWN_MS) {
+                if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
+                    logReelCount(
+                        "fb skipped: cooldown (${sinceLastCount}ms < ${FacebookReelsConfig.COUNT_COOLDOWN_MS}ms) | " +
+                            "authorPattern=${identity.authorPattern} | key=${identity.normalizedKey()} " +
+                            "(stableMs=$stableMs, waitMs=$waitMs)"
+                    )
+                    stopFbPendingCycle()
+                }
+                return
+            }
+
+            commitFbReelCount(
+                identity = identity,
+                coreActionRoleCount = snapshot.rightColumn.coreActionRoleCount,
+                packageName = effectivePkg,
+                now = now,
+                stableMs = stableMs,
+                waitMs = waitMs,
+                reason = fbPendingReason
+            )
+        } else if (waitMs >= FacebookReelsConfig.PENDING_MAX_WAIT_MS + FacebookReelsConfig.IDENTITY_STABILITY_MS) {
+            logReelCount(
+                "fb skipped: stability timeout | authorPattern=${identity.authorPattern} | " +
+                    "key=${identity.normalizedKey()} (stableMs=$stableMs, waitMs=$waitMs)"
+            )
+            stopFbPendingCycle()
         }
     }
 
-    private fun commitFbReelCountOnWorker(
+    private fun commitFbReelCount(
         identity: FbReelIdentity,
         coreActionRoleCount: Int,
         packageName: String,
@@ -4100,10 +3859,10 @@ class ScrollAccessibilityService : AccessibilityService() {
         waitMs: Long,
         reason: String
     ) {
-        recordRecentFbIdentityOnWorker(identity)
+        recordRecentFbIdentity(identity)
         lastCountedFbReelIdentity = identity
         lastFbCountTimeMs = now
-        stopFbPendingCycleOnWorker()
+        stopFbPendingCycle()
         updateLastScrollTime()
 
         logReelCount(
@@ -4116,7 +3875,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         checkFbDailyLimitIfNeeded(packageName)
     }
 
-    private fun recordRecentFbIdentityOnWorker(identity: FbReelIdentity) {
+    private fun recordRecentFbIdentity(identity: FbReelIdentity) {
         val key = identity.normalizedKey()
         val iter = fbRecentCountedIdentities.iterator()
         while (iter.hasNext()) {
@@ -4130,7 +3889,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun tryRefineLateFbCaptionOnWorker(candidate: FbReelIdentity, now: Long): Boolean {
+    private fun tryRefineLateFbCaption(candidate: FbReelIdentity, now: Long): Boolean {
         val last = lastCountedFbReelIdentity ?: return false
         if (now - lastFbCountTimeMs > FacebookReelsConfig.LATE_CAPTION_WINDOW_MS) return false
         if (!last.author.equals(candidate.author, ignoreCase = true)) return false
@@ -4144,7 +3903,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 fbRecentCountedIdentities.removeLast()
                 fbRecentCountedIdentities.addLast(candidate)
             } else {
-                recordRecentFbIdentityOnWorker(candidate)
+                recordRecentFbIdentity(candidate)
             }
             return true
         }
@@ -4155,7 +3914,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun isInRecentFbIdentitiesOnWorker(candidate: FbReelIdentity): Boolean {
+    private fun isInRecentFbIdentities(candidate: FbReelIdentity): Boolean {
         val key = candidate.normalizedKey()
         return fbRecentCountedIdentities.any { existing ->
             existing.normalizedKey() == key
@@ -4164,52 +3923,24 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun checkFbDailyLimitIfNeeded(packageName: String) {
         if (cachedDailyProtectionEnabled && cachedTodayTotal >= cachedDailyGoal) {
-            serviceScope.launch(Dispatchers.Main) {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-                showLimitReachedToast(packageName)
-            }
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            showLimitReachedToast(packageName)
         }
     }
 
-    private fun scheduleResetFbReelsRuntimeState(
-        preserveLastCountedIdentity: Boolean,
-        reason: String
-    ) {
-        val shouldDispatch = fbInForeground || fbReelsState == ReelsState.ACTIVE || !preserveLastCountedIdentity
-        fbInForeground = false
-        if (!shouldDispatch) return
-
-        val handler = synchronized(fbWorkerLock) { fbWorkerHandler }
-        if (handler != null) {
-            handler.post {
-                resetFbReelsRuntimeStateOnWorker(preserveLastCountedIdentity, reason)
-            }
-        } else {
-            val wasActive = fbReelsState == ReelsState.ACTIVE
-            fbReelsState = ReelsState.INACTIVE
-            updateFbReelsActive(false)
-            if (wasActive) {
-                logReelCount("fb state ACTIVE -> INACTIVE ($reason)")
-            }
-        }
-    }
-
-    private fun resetFbReelsRuntimeStateOnWorker(
+    private fun resetFbReelsRuntimeState(
         preserveLastCountedIdentity: Boolean,
         reason: String
     ) {
         val wasActive = fbReelsState == ReelsState.ACTIVE
-        fbPendingEventEvalRunnable?.let { fbWorkerHandler?.removeCallbacks(it) }
-        fbPendingEventEvalRunnable = null
-        fbWorkerHandler?.removeCallbacks(fbActiveCheckRunnable)
-        fbWorkerHandler?.removeCallbacks(fbInactiveCheckRunnable)
-        stopFbPendingCycleOnWorker()
+        fbInForeground = false
+        stopFbPendingCycle()
         fbPresentSinceMs = null
         fbMissingSinceMs = null
         fbIsFrozen = false
         fbReelsState = ReelsState.INACTIVE
         updateFbReelsActive(false)
-        resetFbOverlayTrackingOnWorker()
+        resetFbOverlayTracking()
         if (!preserveLastCountedIdentity) {
             lastCountedFbReelIdentity = null
             fbRecentCountedIdentities.clear()
@@ -4298,20 +4029,37 @@ class ScrollAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
+        isServiceDestroyed = false
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            isScreenOn = pm?.isInteractive ?: true
+        } catch (_: Exception) {
+            isScreenOn = true
+        }
         try {
             serviceInfo = serviceInfo?.apply {
-                flags = flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+                eventTypes = OverlayPlayerConfig.ACCESSIBILITY_EVENT_TYPES
+                notificationTimeout = OverlayPlayerConfig.NOTIFICATION_TIMEOUT_MS
+                flags = (flags or
+                    AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS) and
+                    AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS.inv() and
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS.inv()
             }
         } catch (e: Exception) {
-            Log.e(TAG_SERVICE, "Error enabling key event filter flag", e)
+            Log.e(TAG_SERVICE, "Error configuring AccessibilityServiceInfo", e)
         }
         observePreferencesAndStats()
         if (!isScreenReceiverRegistered) {
             try {
-                registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                }
+                registerReceiver(screenOffReceiver, filter)
                 isScreenReceiverRegistered = true
             } catch (e: Exception) {
-                Log.e(TAG_SERVICE, "Error registering screen-off receiver", e)
+                Log.e(TAG_SERVICE, "Error registering screen on/off receiver", e)
             }
         }
     }
@@ -4424,12 +4172,13 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        overlayGuardJob?.cancel()
-        overlayGuardJob = null
+        stopDetectionLoop()
+        foregroundHintPkg = ""
         overlayGuardNullTicks = 0
         overlayGuardFirstNullMs = 0L
         resetInstaOverlayTracking()
         resetYtOverlayTracking()
+        resetFbOverlayTracking()
         countdownDumpJob?.cancel()
         countdownDumpJob = null
         _countdownRemainingSeconds.value = null
@@ -4444,11 +4193,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
         resetReelsRuntimeState(preserveLastCountedIdentity = false)
         resetYtShortsRuntimeState(preserveLastCountedIdentity = false, reason = "service_destroyed")
-        val wasFbActive = fbReelsState == ReelsState.ACTIVE
-        shutdownFbWorker()
-        if (wasFbActive) {
-            logReelCount("fb state ACTIVE -> INACTIVE (service_destroyed)")
-        }
+        resetFbReelsRuntimeState(preserveLastCountedIdentity = false, reason = "service_destroyed")
         stopMonitoringService()
         serviceJob.cancel()
         super.onDestroy()

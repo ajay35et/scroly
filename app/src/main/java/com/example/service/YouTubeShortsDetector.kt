@@ -1,20 +1,51 @@
 package com.example.service
 
 import android.graphics.Rect
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Shared strict overlay-player thresholds across YouTube Shorts, Instagram Reels, and Facebook Reels.
- * Tune [MIN_PLAYER_WIDTH_FRAC] and [MIN_PLAYER_HEIGHT_FRAC] per device aspect ratio if needed.
+ * Single centralized configuration for accessibility service filtering, adaptive guard/detection
+ * loop timing, IPC throttling, bounded BFS limits, failure circuit-breaker, PerfStats, and
+ * strict full-screen overlay-player thresholds across YouTube Shorts, Instagram Reels, and Facebook Reels.
  */
 object OverlayPlayerConfig {
+    // Accessibility service event & IPC tuning (mirrors res/xml/accessibility_service_config.xml)
+    const val ACCESSIBILITY_EVENT_TYPES =
+        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_SCROLLED
+    const val NOTIFICATION_TIMEOUT_MS = 150L
+
+    // Adaptive guard / single background detection loop intervals
+    const val GUARD_INTERVAL_NORMAL_MS = 250L
+    const val GUARD_INTERVAL_BURST_MS = 100L
+    const val BURST_DURATION_MS = 600L
+    const val REFRESH_MIN_INTERVAL_MS = 300L
+
+    // Bounded BFS tree inspection limits
+    const val NODE_BUDGET = 600
+    const val MAX_DEPTH = 28
+
+    // Detection loop failure circuit-breaker & backoff
+    const val FAILURE_LIMIT = 5
+    const val FAILURE_WINDOW_MS = 600_000L // 10 minutes
+    const val BACKOFF_MS = 1000L
+
+    // PerfStats measurement & slow-scan warning thresholds
+    const val SLOW_SCAN_WARN_MS = 16.0
+    const val SLOW_SCAN_WARN_THROTTLE_MS = 5000L
+    const val PERF_SUMMARY_INTERVAL_MS = 60_000L
+
+    // Shared strict overlay-player thresholds
     const val MIN_PLAYER_WIDTH_FRAC = 0.90f
     const val MIN_PLAYER_HEIGHT_FRAC = 0.70f
 
     const val OVERLAY_SHOW_STABLE_MS = 300L
-    const val OVERLAY_GUARD_INTERVAL_MS = 100L
+    const val OVERLAY_GUARD_INTERVAL_MS = GUARD_INTERVAL_NORMAL_MS
     const val OVERLAY_NO_WINDOW_HIDE_TICKS = 2
 }
 
@@ -183,6 +214,7 @@ data class YtShortsLayoutSnapshot(
     val selectedNonShortsTab: String = "",
     val rightColumn: YtRightColumnAnalysis,
     val identity: YtShortIdentity,
+    val nodesVisited: Int = 0,
     val debugReason: String
 ) {
     fun overlayDebugMetrics(): String {
@@ -221,7 +253,14 @@ object YouTubeShortsDetector {
         val label: String
     )
 
+    private data class BfsQueueNode(
+        val node: AccessibilityNodeInfo,
+        val depth: Int,
+        val isRoot: Boolean
+    )
+
     private class TraversalState {
+        var nodesVisited = 0
         var hasReelRecycler = false
         var hasVisibleEditText = false
         var hasBlockingSheet = false
@@ -249,19 +288,81 @@ object YouTubeShortsDetector {
                 hasBlockingSheet = false,
                 rightColumn = emptyCol,
                 identity = YtShortIdentity("", ""),
+                nodesVisited = 0,
                 debugReason = "invalid screen dimensions"
             )
         }
 
         val state = TraversalState()
-        traverseTree(
-            node = root,
+
+        // ID-first fast reject: query reel_recycler directly before any tree traversal.
+        val reelRecyclerNodes = try {
+            root.findAccessibilityNodeInfosByViewId(YouTubeShortsConfig.REEL_RECYCLER_VIEW_ID)
+        } catch (_: Exception) {
+            null
+        }
+        try {
+            if (!reelRecyclerNodes.isNullOrEmpty()) {
+                val rect = Rect()
+                for (reelNode in reelRecyclerNodes) {
+                    state.nodesVisited++
+                    val visible = try { reelNode.isVisibleToUser } catch (_: Exception) { false }
+                    if (!visible) continue
+                    reelNode.getBoundsInScreen(rect)
+                    if (rect.width() > 0 && rect.height() > 0 &&
+                        rect.right > 0 && rect.bottom > 0 &&
+                        rect.left < screenW && rect.top < screenH
+                    ) {
+                        state.hasReelRecycler = true
+                        val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
+                        val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
+                        val area = clippedWFrac * clippedHFrac
+                        if (area > state.bestPlayerArea) {
+                            state.bestPlayerArea = area
+                            state.bestPlayerWFrac = clippedWFrac
+                            state.bestPlayerHFrac = clippedHFrac
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (reelRecyclerNodes != null) {
+                for (reelNode in reelRecyclerNodes) {
+                    safeRecycle(reelNode)
+                }
+            }
+        }
+
+        if (!state.hasReelRecycler) {
+            return YtShortsLayoutSnapshot(
+                isShortsLayout = false,
+                hasReelRecycler = false,
+                hasVisibleEditText = false,
+                hasBlockingSheet = false,
+                playerWidthFrac = 0f,
+                playerHeightFrac = 0f,
+                hasFullScreenPlayer = false,
+                hasYoutubeLogo = false,
+                selectedNonShortsTab = "",
+                rightColumn = emptyRightColumnAnalysis("missing reel_recycler"),
+                identity = YtShortIdentity("", ""),
+                nodesVisited = state.nodesVisited,
+                debugReason = "missing reel_recycler"
+            )
+        }
+
+        traverseTreeBoundedBfs(
+            root = root,
             screenW = screenW,
             screenH = screenH,
             state = state
         )
 
-        val rightColumn = analyzeRightColumn(state.rawRightCandidates, state.bottomClickableCenters)
+        val rightColumn = if (!state.hasVisibleEditText && !state.hasBlockingSheet && !state.hasYoutubeLogo) {
+            analyzeRightColumn(state.rawRightCandidates, state.bottomClickableCenters)
+        } else {
+            emptyRightColumnAnalysis("aborted on negative signal")
+        }
         val selectedNonShortsTab = detectSelectedNonShortsBottomTab(state.bottomTabCandidates)
         val hasFullScreenPlayer =
             state.bestPlayerWFrac >= OverlayPlayerConfig.MIN_PLAYER_WIDTH_FRAC &&
@@ -277,7 +378,7 @@ object YouTubeShortsDetector {
                 rightColumn.matched
 
         // Extract identity strictly from settled bottom-left on-screen nodes
-        val identity = if (!state.hasVisibleEditText && !state.hasBlockingSheet) {
+        val identity = if (!state.hasVisibleEditText && !state.hasBlockingSheet && !state.hasYoutubeLogo) {
             extractSettledIdentity(state.settledBottomLeftNodes)
         } else {
             YtShortIdentity("", "")
@@ -313,6 +414,7 @@ object YouTubeShortsDetector {
             selectedNonShortsTab = selectedNonShortsTab,
             rightColumn = rightColumn,
             identity = identity,
+            nodesVisited = state.nodesVisited,
             debugReason = debugReason
         )
     }
@@ -469,154 +571,168 @@ object YouTubeShortsDetector {
         return ""
     }
 
-    private fun traverseTree(
-        node: AccessibilityNodeInfo,
+    private fun traverseTreeBoundedBfs(
+        root: AccessibilityNodeInfo,
         screenW: Int,
         screenH: Int,
         state: TraversalState
     ) {
+        val queue = ArrayDeque<BfsQueueNode>()
+        queue.addLast(BfsQueueNode(node = root, depth = 0, isRoot = true))
+
         try {
-            val isVisible = try { node.isVisibleToUser } catch (_: Exception) { false }
-            val cls = try { node.className?.toString() ?: "" } catch (_: Exception) { "" }
-            val viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" }
+            while (queue.isNotEmpty() && state.nodesVisited < OverlayPlayerConfig.NODE_BUDGET) {
+                val item = queue.removeFirst()
+                val node = item.node
+                try {
+                    state.nodesVisited++
 
-            if (isVisible) {
-                if (cls.contains("EditText", ignoreCase = true)) {
-                    state.hasVisibleEditText = true
-                }
+                    val isVisible = try { node.isVisibleToUser } catch (_: Exception) { false }
+                    val cls = try { node.className?.toString() ?: "" } catch (_: Exception) { "" }
+                    val viewId = try { node.viewIdResourceName ?: "" } catch (_: Exception) { "" }
 
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                val w = rect.width()
-                val h = rect.height()
-
-                if (w > 0 && h > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH) {
-                    val leftFrac = rect.left.toFloat() / screenW
-                    val topFrac = rect.top.toFloat() / screenH
-                    val rightFrac = rect.right.toFloat() / screenW
-                    val bottomFrac = rect.bottom.toFloat() / screenH
-                    val widthFrac = w.toFloat() / screenW
-                    val heightFrac = h.toFloat() / screenH
-                    val centerXFrac = (leftFrac + rightFrac) * 0.5f
-                    val centerYFrac = (topFrac + bottomFrac) * 0.5f
-
-                    val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
-                    val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
-
-                    if (viewId == YouTubeShortsConfig.REEL_RECYCLER_VIEW_ID ||
-                        viewId == YouTubeShortsConfig.REEL_PLAYER_PAGE_CONTENT_ID
-                    ) {
-                        val area = clippedWFrac * clippedHFrac
-                        if (area > state.bestPlayerArea) {
-                            state.bestPlayerArea = area
-                            state.bestPlayerWFrac = clippedWFrac
-                            state.bestPlayerHFrac = clippedHFrac
+                    if (isVisible) {
+                        if (cls.contains("EditText", ignoreCase = true)) {
+                            state.hasVisibleEditText = true
+                            break
                         }
-                        if (viewId == YouTubeShortsConfig.REEL_RECYCLER_VIEW_ID) {
-                            state.hasReelRecycler = true
+                        if (isBlockingSheetViewId(viewId)) {
+                            state.hasBlockingSheet = true
+                            break
                         }
-                    }
-                    if (viewId == YouTubeShortsConfig.YOUTUBE_LOGO_ID && topFrac < 0.25f) {
-                        state.hasYoutubeLogo = true
-                    }
-                    if (isBlockingSheetViewId(viewId)) {
-                        state.hasBlockingSheet = true
-                    }
 
-                    val clickable = try { node.isClickable } catch (_: Exception) { false }
-                    val selected = try { node.isSelected } catch (_: Exception) { false }
-                    val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
-                    val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                        val rect = Rect()
+                        node.getBoundsInScreen(rect)
+                        val w = rect.width()
+                        val h = rect.height()
 
-                    // Bounds completely inside screen (excludes next/previous Shorts with topFrac < 0 or > 1.0)
-                    val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
-                        rect.right <= screenW && rect.bottom <= screenH
+                        if (w > 0 && h > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH) {
+                            val leftFrac = rect.left.toFloat() / screenW
+                            val topFrac = rect.top.toFloat() / screenH
+                            val rightFrac = rect.right.toFloat() / screenW
+                            val bottomFrac = rect.bottom.toFloat() / screenH
+                            val widthFrac = w.toFloat() / screenW
+                            val heightFrac = h.toFloat() / screenH
+                            val centerXFrac = (leftFrac + rightFrac) * 0.5f
+                            val centerYFrac = (topFrac + bottomFrac) * 0.5f
 
-                    // Track clickable / selectable nodes in the bottom navigation strip
-                    if (completelyOnScreen && topFrac >= YouTubeShortsConfig.BOTTOM_BAR_MIN_TOP_FRAC) {
-                        if (clickable) {
-                            state.bottomClickableCenters.add(Pair(leftFrac, centerYFrac))
-                        }
-                        val label = desc.ifEmpty { text }
-                        if ((clickable || selected) && label.isNotEmpty()) {
-                            state.bottomTabCandidates.add(
-                                BottomTabCandidate(
-                                    leftFrac = leftFrac,
-                                    centerYFrac = centerYFrac,
-                                    isSelected = selected,
-                                    label = label
+                            if (viewId == YouTubeShortsConfig.YOUTUBE_LOGO_ID && topFrac < 0.25f) {
+                                state.hasYoutubeLogo = true
+                                break
+                            }
+
+                            if (viewId == YouTubeShortsConfig.REEL_RECYCLER_VIEW_ID ||
+                                viewId == YouTubeShortsConfig.REEL_PLAYER_PAGE_CONTENT_ID
+                            ) {
+                                val clippedWFrac = (rect.right.coerceIn(0, screenW) - rect.left.coerceIn(0, screenW)).toFloat() / screenW
+                                val clippedHFrac = (rect.bottom.coerceIn(0, screenH) - rect.top.coerceIn(0, screenH)).toFloat() / screenH
+                                val area = clippedWFrac * clippedHFrac
+                                if (area > state.bestPlayerArea) {
+                                    state.bestPlayerArea = area
+                                    state.bestPlayerWFrac = clippedWFrac
+                                    state.bestPlayerHFrac = clippedHFrac
+                                }
+                                if (viewId == YouTubeShortsConfig.REEL_RECYCLER_VIEW_ID) {
+                                    state.hasReelRecycler = true
+                                }
+                            }
+
+                            val clickable = try { node.isClickable } catch (_: Exception) { false }
+                            val selected = try { node.isSelected } catch (_: Exception) { false }
+                            val text = try { node.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+                            val desc = try { node.contentDescription?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
+
+                            val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
+                                rect.right <= screenW && rect.bottom <= screenH
+
+                            if (completelyOnScreen && topFrac >= YouTubeShortsConfig.BOTTOM_BAR_MIN_TOP_FRAC) {
+                                if (clickable) {
+                                    state.bottomClickableCenters.add(Pair(leftFrac, centerYFrac))
+                                }
+                                val label = desc.ifEmpty { text }
+                                if ((clickable || selected) && label.isNotEmpty()) {
+                                    state.bottomTabCandidates.add(
+                                        BottomTabCandidate(
+                                            leftFrac = leftFrac,
+                                            centerYFrac = centerYFrac,
+                                            isSelected = selected,
+                                            label = label
+                                        )
+                                    )
+                                }
+                            }
+
+                            if (clickable && completelyOnScreen && leftFrac > YouTubeShortsConfig.RIGHT_COL_MIN_X) {
+                                val aspectRatio = w.toFloat() / h.toFloat()
+                                state.rawRightCandidates.add(
+                                    YtRightColNode(
+                                        rect = rect,
+                                        leftFrac = leftFrac,
+                                        topFrac = topFrac,
+                                        rightFrac = rightFrac,
+                                        bottomFrac = bottomFrac,
+                                        centerXFrac = centerXFrac,
+                                        centerYFrac = centerYFrac,
+                                        widthFrac = widthFrac,
+                                        heightFrac = heightFrac,
+                                        aspectRatio = aspectRatio,
+                                        viewId = viewId,
+                                        className = cls,
+                                        text = text,
+                                        contentDesc = desc
+                                    )
                                 )
-                            )
+                            }
+
+                            if (completelyOnScreen &&
+                                leftFrac < YouTubeShortsConfig.IDENTITY_MAX_LEFT_FRAC &&
+                                topFrac >= YouTubeShortsConfig.IDENTITY_MIN_TOP_FRAC &&
+                                topFrac <= YouTubeShortsConfig.IDENTITY_MAX_TOP_FRAC &&
+                                (desc.isNotEmpty() || text.isNotEmpty()) &&
+                                (clickable || isHandleCandidateText(desc, text))
+                            ) {
+                                state.settledBottomLeftNodes.add(
+                                    SettledBottomLeftNode(
+                                        leftFrac = leftFrac,
+                                        topFrac = topFrac,
+                                        rightFrac = rightFrac,
+                                        bottomFrac = bottomFrac,
+                                        isClickable = clickable,
+                                        className = cls,
+                                        viewId = viewId,
+                                        text = text,
+                                        contentDesc = desc
+                                    )
+                                )
+                            }
                         }
                     }
 
-                    // Collect right-side clickable nodes (x > 0.80 * screenWidth) completely inside screen
-                    if (clickable && completelyOnScreen && leftFrac > YouTubeShortsConfig.RIGHT_COL_MIN_X) {
-                        val aspectRatio = w.toFloat() / h.toFloat()
-                        state.rawRightCandidates.add(
-                            YtRightColNode(
-                                rect = rect,
-                                leftFrac = leftFrac,
-                                topFrac = topFrac,
-                                rightFrac = rightFrac,
-                                bottomFrac = bottomFrac,
-                                centerXFrac = centerXFrac,
-                                centerYFrac = centerYFrac,
-                                widthFrac = widthFrac,
-                                heightFrac = heightFrac,
-                                aspectRatio = aspectRatio,
-                                viewId = viewId,
-                                className = cls,
-                                text = text,
-                                contentDesc = desc
-                            )
-                        )
+                    if (item.depth < OverlayPlayerConfig.MAX_DEPTH) {
+                        val childCount = try { node.childCount } catch (_: Exception) { 0 }
+                        for (i in 0 until childCount) {
+                            if (state.nodesVisited + queue.size >= OverlayPlayerConfig.NODE_BUDGET) break
+                            val child = try { node.getChild(i) } catch (_: Exception) { null }
+                            if (child != null) {
+                                queue.addLast(BfsQueueNode(node = child, depth = item.depth + 1, isRoot = false))
+                            }
+                        }
                     }
-
-                    // Collect settled bottom-left nodes when visible, completely inside screen,
-                    // leftFrac < 0.50, topFrac in 0.75..0.95, and either clickable OR handle-like text.
-                    if (completelyOnScreen &&
-                        leftFrac < YouTubeShortsConfig.IDENTITY_MAX_LEFT_FRAC &&
-                        topFrac >= YouTubeShortsConfig.IDENTITY_MIN_TOP_FRAC &&
-                        topFrac <= YouTubeShortsConfig.IDENTITY_MAX_TOP_FRAC &&
-                        (desc.isNotEmpty() || text.isNotEmpty()) &&
-                        (clickable || isHandleCandidateText(desc, text))
-                    ) {
-                        state.settledBottomLeftNodes.add(
-                            SettledBottomLeftNode(
-                                leftFrac = leftFrac,
-                                topFrac = topFrac,
-                                rightFrac = rightFrac,
-                                bottomFrac = bottomFrac,
-                                isClickable = clickable,
-                                className = cls,
-                                viewId = viewId,
-                                text = text,
-                                contentDesc = desc
-                            )
-                        )
+                } catch (_: Exception) {
+                    // Continue traversal safely if a transient node fails
+                } finally {
+                    if (!item.isRoot) {
+                        safeRecycle(node)
                     }
                 }
             }
-
-            val childCount = try { node.childCount } catch (_: Exception) { 0 }
-            for (i in 0 until childCount) {
-                val child = try { node.getChild(i) } catch (_: Exception) { null }
-                if (child != null) {
-                    try {
-                        traverseTree(
-                            node = child,
-                            screenW = screenW,
-                            screenH = screenH,
-                            state = state
-                        )
-                    } finally {
-                        safeRecycle(child)
-                    }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (!leftover.isRoot) {
+                    safeRecycle(leftover.node)
                 }
             }
-        } catch (_: Exception) {
-            // Continue traversal safely if a transient node fails
         }
     }
 
