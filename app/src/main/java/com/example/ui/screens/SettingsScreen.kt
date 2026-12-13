@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Visibility
@@ -200,6 +201,7 @@ private fun AccountPreferencesContent(
     val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
     val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = false)
     val notificationsEnabled by repository.preferencesManager.notificationsEnabledFlow.collectAsState(initial = true)
+    val longScrollAlertEnabled by repository.preferencesManager.longScrollAlertEnabledFlow.collectAsState(initial = true)
     val vibrationsEnabled by repository.preferencesManager.vibrationsEnabledFlow.collectAsState(initial = true)
     val overlayTransparency by repository.preferencesManager.overlayTransparencyFlow.collectAsState(initial = 0.85f)
     val overlayScale by repository.preferencesManager.overlayScaleFlow.collectAsState(initial = 1.0f)
@@ -446,6 +448,25 @@ private fun AccountPreferencesContent(
                         },
                         icon = Icons.Rounded.NotificationsActive,
                         paddingValues = PaddingValues(vertical = 12.dp)
+                    )
+
+                    HorizontalDivider(color = GlassStrokeSoft)
+
+                    SettingsSwitchRow(
+                        title = "Long Scroll Alert",
+                        subtitle = if (notificationsEnabled) {
+                            "Get a gentle notification after 40 minutes of continuous reels"
+                        } else {
+                            "Turn on Notifications above to enable 40-minute alerts"
+                        },
+                        checked = longScrollAlertEnabled,
+                        onCheckedChange = {
+                            scope.launch { repository.preferencesManager.setLongScrollAlertEnabled(it) }
+                        },
+                        icon = Icons.Rounded.Timer,
+                        paddingValues = PaddingValues(vertical = 12.dp),
+                        enabled = notificationsEnabled,
+                        switchTestTag = "long_scroll_alert_switch"
                     )
 
                     HorizontalDivider(color = GlassStrokeSoft)
@@ -1199,17 +1220,19 @@ fun SettingsSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
     icon: ImageVector,
     paddingValues: PaddingValues = PaddingValues(16.dp),
+    enabled: Boolean = true,
     switchTestTag: String? = null
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.48f)
             .padding(paddingValues),
         verticalAlignment = Alignment.CenterVertically
     ) {
         ScrolyIconBadge(
             icon = icon,
-            tint = if (checked) GoldPrimary else TextWarmGrey,
+            tint = if (checked && enabled) GoldPrimary else TextWarmGrey,
             size = 38.dp,
             iconSize = 19.dp,
             cornerRadius = 12.dp
@@ -1236,6 +1259,7 @@ fun SettingsSwitchRow(
         ScrolySwitch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier
         )
     }

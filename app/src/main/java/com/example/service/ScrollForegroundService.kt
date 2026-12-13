@@ -4,13 +4,16 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.TextView
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
@@ -45,6 +48,7 @@ import com.example.ui.components.brainLevelFor
 import com.example.ui.components.mascotMoodFor
 import com.example.ui.theme.GroteskFontFamily
 import com.example.ui.theme.ScrolyTextStyles
+import com.example.utils.ContinuousWatchMessages
 import com.example.utils.DebugLogManager
 import com.example.utils.MotivationalMessages
 import kotlinx.coroutines.*
@@ -82,6 +86,13 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
     private var timerJob: Job? = null
     private var visibilityJob: Job? = null
     private var prefsJob: Job? = null
+    private var alertsPrefJob: Job? = null
+    private var watchTickerJob: Job? = null
+    private var focusBlockJob: Job? = null
+    private var focusPillDismissJob: Job? = null
+    private var focusPillView: View? = null
+    @Volatile
+    private var alertsEnabledCombined = true
 
     private data class OverlayVisibilityState(
         val shouldShow: Boolean,
@@ -93,8 +104,27 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
     companion object {
         private const val TAG_OVERLAY_WINDOW = "OverlayWindow"
+        private const val TAG_WATCH_ALERT = "WatchAlert"
         const val NOTIFICATION_ID = 888
         const val CHANNEL_ID = "scroll_guardian_monitor_channel"
+        private const val ALERT_CHANNEL_ID = "scroll_guardian_alert_channel"
+        private const val LONG_WATCH_NOTIFICATION_ID = 1001
+
+        // Continuous watching alert configuration (40 min milestone, 2 min break grace)
+        const val CONTINUOUS_WATCH_ALERT_MS = 40 * 60_000L
+        const val CONTINUOUS_BREAK_GRACE_MS = 2 * 60_000L
+        private const val WATCH_TICK_INTERVAL_MS = 20_000L
+        private const val FOCUS_PILL_DURATION_MS = 3_500L
+
+        @Volatile
+        private var isWatchingActive = false
+        @Volatile
+        private var watchSessionStartMs = 0L
+        @Volatile
+        private var lastWatchingEndedMs = 0L
+        @Volatile
+        private var lastNotifiedMilestone = 0
+
         private var isServiceRunning = false
         fun isRunning(): Boolean = isServiceRunning
     }
@@ -123,6 +153,8 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         }
 
         setupOverlay()
+        observeLongScrollAlertPrefs()
+        observeFocusBlockEvents()
         startActiveTimer()
         (application as ScrollApplication).leaderboardSyncManager.onAppOrServiceStarted()
     }
@@ -236,6 +268,7 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                         logOverlayWindowTransition(visible = false, state = state)
                     }
                 }
+                onWatchingStateChanged(state.shouldShow)
             }
         }
     }
@@ -423,6 +456,223 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         notificationManager.notify(999, notification)
     }
 
+    private fun observeLongScrollAlertPrefs() {
+        val prefs = (application as ScrollApplication).repository.preferencesManager
+        alertsPrefJob?.cancel()
+        alertsPrefJob = serviceScope.launch {
+            combine(
+                prefs.longScrollAlertEnabledFlow,
+                prefs.notificationsEnabledFlow
+            ) { longScrollOn, notificationsOn ->
+                longScrollOn && notificationsOn
+            }.distinctUntilChanged().collect { enabled ->
+                alertsEnabledCombined = enabled
+                if (!enabled) {
+                    watchTickerJob?.cancel()
+                    watchTickerJob = null
+                } else if (watchSessionStartMs > 0L) {
+                    val now = System.currentTimeMillis()
+                    if (!isWatchingActive && lastWatchingEndedMs > 0L && now - lastWatchingEndedMs > CONTINUOUS_BREAK_GRACE_MS) {
+                        resetContinuousWatchSession()
+                    } else {
+                        ensureWatchTickerRunning()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onWatchingStateChanged(watching: Boolean) {
+        val now = System.currentTimeMillis()
+        if (watching) {
+            val withinGrace = watchSessionStartMs > 0L &&
+                (lastWatchingEndedMs == 0L || (now - lastWatchingEndedMs) <= CONTINUOUS_BREAK_GRACE_MS)
+            if (!withinGrace) {
+                watchSessionStartMs = now
+                lastNotifiedMilestone = 0
+            }
+            lastWatchingEndedMs = 0L
+            isWatchingActive = true
+            if (alertsEnabledCombined) {
+                ensureWatchTickerRunning()
+            }
+        } else {
+            if (isWatchingActive || watchSessionStartMs > 0L) {
+                isWatchingActive = false
+                if (lastWatchingEndedMs == 0L) {
+                    lastWatchingEndedMs = now
+                }
+            }
+        }
+    }
+
+    private fun resetContinuousWatchSession() {
+        isWatchingActive = false
+        watchSessionStartMs = 0L
+        lastWatchingEndedMs = 0L
+        lastNotifiedMilestone = 0
+        watchTickerJob?.cancel()
+        watchTickerJob = null
+    }
+
+    private fun ensureWatchTickerRunning() {
+        if (isServiceDestroyed || !alertsEnabledCombined || watchSessionStartMs <= 0L) return
+        if (watchTickerJob?.isActive == true) return
+        watchTickerJob = serviceScope.launch {
+            while (isActive && !isServiceDestroyed && alertsEnabledCombined && watchSessionStartMs > 0L) {
+                val now = System.currentTimeMillis()
+                if (!isWatchingActive) {
+                    if (lastWatchingEndedMs > 0L && (now - lastWatchingEndedMs) > CONTINUOUS_BREAK_GRACE_MS) {
+                        resetContinuousWatchSession()
+                        break
+                    }
+                } else {
+                    val elapsedMs = now - watchSessionStartMs
+                    val milestone = (elapsedMs / CONTINUOUS_WATCH_ALERT_MS).toInt()
+                    if (milestone >= 1 && milestone > lastNotifiedMilestone && alertsEnabledCombined) {
+                        lastNotifiedMilestone = milestone
+                        val minutes = (elapsedMs / 60_000L).toInt().coerceAtLeast(1)
+                        triggerLongWatchNotification(minutes)
+                    }
+                }
+                delay(WATCH_TICK_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun triggerLongWatchNotification(minutes: Int) {
+        if (!alertsEnabledCombined) return
+        val prompt = ContinuousWatchMessages.pickForMinutes(minutes)
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (notificationManager.getNotificationChannel(ALERT_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "Scroly Reminders",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    enableVibration(true)
+                }
+                notificationManager.createNotificationChannel(channel)
+            }
+        }
+
+        val intent = Intent(this, Class.forName("com.example.MainActivity"))
+        val pendingIntent = PendingIntent.getActivity(
+            this, 1, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+            .setContentTitle(prompt.title)
+            .setContentText(prompt.message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(prompt.message))
+            .setSmallIcon(com.example.R.mipmap.ic_launcher)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .build()
+
+        notificationManager.notify(LONG_WATCH_NOTIFICATION_ID, notification)
+
+        val logLine = "WatchAlert: sent minutes=$minutes"
+        Log.d(TAG_WATCH_ALERT, logLine)
+        val appCtx = applicationContext ?: return
+        val timestamp = DebugLogManager.currentTimestamp()
+        serviceScope.launch(fileLogDispatcher) {
+            DebugLogManager.appendReelCount(appCtx, "[$timestamp] $logLine\n")
+        }
+    }
+
+    private fun observeFocusBlockEvents() {
+        focusBlockJob?.cancel()
+        focusBlockJob = serviceScope.launch {
+            ScrollAccessibilityService.focusBlockEvent.collect { message ->
+                if (!isServiceDestroyed) {
+                    showFocusBlockPill(message)
+                }
+            }
+        }
+    }
+
+    private fun showFocusBlockPill(message: String) {
+        val wm = windowManager ?: return
+        val existingText = focusPillView as? TextView
+        if (existingText != null) {
+            existingText.text = message
+            scheduleFocusPillDismiss()
+            return
+        }
+
+        val density = resources.displayMetrics.density
+        val padH = (18 * density).toInt()
+        val padV = (11 * density).toInt()
+        val radiusPx = 28f * density
+        val strokePx = (1.2f * density).toInt().coerceAtLeast(1)
+
+        val pillBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(android.graphics.Color.argb(242, 26, 22, 18))
+            setStroke(strokePx, android.graphics.Color.argb(210, 239, 68, 68))
+        }
+
+        val textView = TextView(this).apply {
+            text = message
+            setTextColor(android.graphics.Color.parseColor("#FAF6EE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(padH, padV, padH, padV)
+            background = pillBg
+            elevation = 10f * density
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = (64 * density).toInt()
+        }
+
+        try {
+            wm.addView(textView, params)
+            focusPillView = textView
+            scheduleFocusPillDismiss()
+        } catch (e: Exception) {
+            Log.e(TAG_OVERLAY_WINDOW, "Error adding focus mode pill", e)
+            focusPillView = null
+        }
+    }
+
+    private fun scheduleFocusPillDismiss() {
+        focusPillDismissJob?.cancel()
+        focusPillDismissJob = serviceScope.launch {
+            delay(FOCUS_PILL_DURATION_MS)
+            removeFocusBlockPill()
+        }
+    }
+
+    private fun removeFocusBlockPill() {
+        focusPillDismissJob?.cancel()
+        focusPillDismissJob = null
+        val view = focusPillView ?: return
+        focusPillView = null
+        try {
+            windowManager?.removeView(view)
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onDestroy() {
         isServiceRunning = false
         isServiceDestroyed = true
@@ -430,6 +680,13 @@ class ScrollForegroundService : Service(), LifecycleOwner, ViewModelStoreOwner, 
         visibilityJob = null
         prefsJob?.cancel()
         prefsJob = null
+        alertsPrefJob?.cancel()
+        alertsPrefJob = null
+        watchTickerJob?.cancel()
+        watchTickerJob = null
+        focusBlockJob?.cancel()
+        focusBlockJob = null
+        removeFocusBlockPill()
         timerJob?.cancel()
         timerJob = null
         if (isOverlayAdded) {

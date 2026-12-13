@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.example.ScrollApplication
+import com.example.utils.AdLabels
 import com.example.utils.DebugLogManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -24,8 +25,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -145,6 +149,9 @@ object InstagramReelsConfig {
     const val COUNTDOWN_SECOND_DUMP_DELAY_MS = 3000L // Delay between first and second countdown TreeDump
     const val MIN_HORIZONTAL_IGNORE_PX = 10    // Legacy threshold for horizontal scroll checks
     const val CAPTION_PREFIX_LENGTH = 40       // Number of caption chars included in Reel identity
+    const val RECENT_IDENTITY_HISTORY_SIZE = 5 // Keep last 5 counted Reels to block backward-scroll recounts
+    const val IDENTITY_HISTORY_EXPIRE_MS = 30 * 60_000L // Expire recent history after 30 min inactivity
+    const val USE_SCROLL_DIRECTION_FOR_SKIP = false       // Log-only scrollDeltaY direction helper
 }
 
 class ScrollAccessibilityService : AccessibilityService() {
@@ -203,6 +210,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         val hasFullScreenClipsPager: Boolean = false,
         val hasCommentThreadEditText: Boolean = false,
         val selectedNonReelsTab: String = "",
+        val isAd: Boolean = false,
+        val adMatchedLabel: String = "",
         val isTransitioning: Boolean,
         val identity: ReelIdentity,
         val nodesVisited: Int = 0,
@@ -361,6 +370,10 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var cachedDailyProtectionEnabled = false
     @Volatile
     private var cachedVibrationsEnabled = true
+    @Volatile
+    private var cachedFocusModeEnabled = false
+    @Volatile
+    private var lastFocusBlockTimeMs = 0L
     private var lastRoastTime = 0L
 
     // Scroll coordinate tracking for pre-API 30 vertical scroll fallback
@@ -382,10 +395,13 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var pendingInitialReelCount = false
 
     // Instagram Reels counting & duplicate protection
+    private val instaRecentCountedIdentities = ArrayDeque<ReelIdentity>()
     private var lastCountedReelIdentity: ReelIdentity? = null
     private var lastInstagramCountTimeMs = 0L
     private var lastFingerSwipeScrollTimeMs = 0L
     private var hasUnconsumedFingerSwipe = false
+    private var lastLoggedSkippedInstaAdKey: String? = null
+    private var lastLoggedDuplicateInstaKey: String? = null
 
     // Debug TreeDump & ReelCount file-log state
     @Volatile
@@ -410,12 +426,13 @@ class ScrollAccessibilityService : AccessibilityService() {
     private var ytStableIdentity: YtShortIdentity? = null
     private var ytStableSinceMs = 0L
 
-    // Last 3 counted YouTube Short identities (duplicate protection)
+    // Last 5 counted YouTube Short identities (duplicate protection)
     private val ytRecentCountedIdentities = ArrayDeque<YtShortIdentity>()
     private var lastCountedYtShortIdentity: YtShortIdentity? = null
     private var lastYtCountTimeMs = 0L
     private var lastYtScrollHintTimeMs = 0L
     private var lastYtNonShortsReasonLogTimeMs = 0L
+    private var lastLoggedSkippedYtAdKey: String? = null
 
     // Legacy YouTube Shorts cache fields (kept intact for reference)
     private var lastYtShortsCheckTime = 0L
@@ -1025,6 +1042,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         val exactCommentFound = BooleanArray(1)
         val exactShareFound = BooleanArray(1)
         val hasExcludedId = BooleanArray(1)
+        val hasAdLabel = BooleanArray(1)
+        val adMatchedLabel = arrayOf("")
 
         collectLayoutCandidatesBoundedBfs(
             root = root,
@@ -1045,6 +1064,8 @@ class ScrollAccessibilityService : AccessibilityService() {
             bestPagerWFrac = bestPagerWFrac,
             bestPagerHFrac = bestPagerHFrac,
             hasCommentThreadEditText = hasCommentThreadEditText,
+            hasAdLabel = hasAdLabel,
+            adMatchedLabel = adMatchedLabel,
             nodesVisitedCount = nodesVisitedCount
         )
 
@@ -1171,6 +1192,8 @@ class ScrollAccessibilityService : AccessibilityService() {
             hasFullScreenClipsPager = finalFullScreenClipsPager,
             hasCommentThreadEditText = hasCommentThreadEditText[0],
             selectedNonReelsTab = selectedNonReelsTab,
+            isAd = hasAdLabel[0],
+            adMatchedLabel = adMatchedLabel[0],
             isTransitioning = isTransitioning,
             identity = identity,
             nodesVisited = nodesVisitedCount[0],
@@ -1235,6 +1258,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         bestPagerWFrac: FloatArray,
         bestPagerHFrac: FloatArray,
         hasCommentThreadEditText: BooleanArray,
+        hasAdLabel: BooleanArray,
+        adMatchedLabel: Array<String>,
         nodesVisitedCount: IntArray
     ) {
         val queue = ArrayDeque<IgBfsQueueNode>()
@@ -1300,6 +1325,20 @@ class ScrollAccessibilityService : AccessibilityService() {
 
                             val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
                                 rect.right <= screenW && rect.bottom <= screenH
+                            if (!hasAdLabel[0] &&
+                                completelyOnScreen &&
+                                leftFrac < 0.75f &&
+                                topFrac >= 0.50f &&
+                                bottomFrac <= 0.96f &&
+                                viewId != InstagramReelsConfig.CAPTION_VIEW_ID &&
+                                viewId != InstagramReelsConfig.USERNAME_VIEW_ID
+                            ) {
+                                val matchedAd = AdLabels.matchAdLabel(text, desc)
+                                if (matchedAd != null) {
+                                    hasAdLabel[0] = true
+                                    adMatchedLabel[0] = matchedAd
+                                }
+                            }
                             if (completelyOnScreen && topFrac >= InstagramReelsConfig.BOTTOM_BAR_MIN_TOP_FRAC) {
                                 val navLabel = desc.ifEmpty { text }
                                 if ((clickable || selected) && navLabel.isNotEmpty()) {
@@ -1582,8 +1621,8 @@ class ScrollAccessibilityService : AccessibilityService() {
                 clean == "less" ||
                 clean == "… more" ||
                 clean == "... more" ||
-                clean == "sponsored" ||
-                clean == "reels"
+                clean == "reels" ||
+                AdLabels.matchAdLabel(text, "") != null
     }
 
     private fun normalizeUsername(raw: String): String {
@@ -1633,6 +1672,11 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (!accepted) return
 
         val now = scroll.timestampMs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && deltaY < 0) {
+            logReelCount(
+                "backward swipe detected (platform=instagram, scrollDeltaY=$deltaY, useForSkip=${InstagramReelsConfig.USE_SCROLL_DIRECTION_FOR_SKIP})"
+            )
+        }
         // Valid vertical scroll detected inside active Reels (no touch-interaction events required)
         lastFingerSwipeScrollTimeMs = now
         hasUnconsumedFingerSwipe = true
@@ -1735,6 +1779,8 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     private fun transitionToActive(snapshot: ReelsLayoutSnapshot) {
+        val now = System.currentTimeMillis()
+        expireInstaIdentityHistoryIfNeeded(now)
         reelsState = ReelsState.ACTIVE
         reelsPresentSinceMs = null
         reelsMissingSinceMs = null
@@ -1742,6 +1788,14 @@ class ScrollAccessibilityService : AccessibilityService() {
         updateInstaReelsActive(true)
         updateLastScrollTime()
         logReelCount("state INACTIVE -> ACTIVE (identity=${snapshot.identity.normalizedKey()})")
+
+        if (snapshot.isAd) {
+            pendingInitialReelCount = false
+            lastLoggedSkippedInstaAdKey = "${snapshot.adMatchedLabel}|${snapshot.identity.normalizedKey()}"
+            logReelCount("skipped: ad reel (label='${snapshot.adMatchedLabel}', identity=${snapshot.identity.normalizedKey()})")
+            return
+        }
+        lastLoggedSkippedInstaAdKey = null
 
         if (snapshot.isTransitioning) {
             pendingInitialReelCount = true
@@ -1755,7 +1809,12 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
 
         pendingInitialReelCount = false
-        tryCountReel(snapshot.identity, CountTriggerReason.INACTIVE_TO_ACTIVE)
+        tryCountReel(
+            identity = snapshot.identity,
+            reason = CountTriggerReason.INACTIVE_TO_ACTIVE,
+            isAd = snapshot.isAd,
+            adMatchedLabel = snapshot.adMatchedLabel
+        )
     }
 
     private fun transitionToInactive(reason: String) {
@@ -1767,6 +1826,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         hasUnconsumedFingerSwipe = false
         pendingIdentityCandidate = null
         pendingIdentitySinceMs = 0L
+        lastLoggedSkippedInstaAdKey = null
+        lastLoggedDuplicateInstaKey = null
         updateInstaReelsActive(false)
         if (_overlayInstaReelsActive.value) {
             hideOverlayForPlatform(
@@ -1775,16 +1836,34 @@ class ScrollAccessibilityService : AccessibilityService() {
                 packageName = _currentApp.value.ifEmpty { InstagramReelsConfig.PACKAGE_NAME }
             )
         }
-        logReelCount("state ACTIVE -> INACTIVE (reason=$reason; lastCountedIdentity preserved)")
+        logReelCount(
+            "state ACTIVE -> INACTIVE (reason=$reason; recentIdentitiesPreserved=${instaRecentCountedIdentities.size})"
+        )
     }
 
     private fun handleActiveSnapshot(snapshot: ReelsLayoutSnapshot, now: Long) {
+        expireInstaIdentityHistoryIfNeeded(now)
+
         if (snapshot.isTransitioning) {
             pendingIdentityCandidate = null
             pendingIdentitySinceMs = 0L
             logReelCount("skipped: swipe transition in progress (multiple creators visible)")
             return
         }
+
+        if (snapshot.isAd) {
+            pendingIdentityCandidate = null
+            pendingIdentitySinceMs = 0L
+            pendingInitialReelCount = false
+            hasUnconsumedFingerSwipe = false
+            val adKey = "${snapshot.adMatchedLabel}|${snapshot.identity.normalizedKey()}"
+            if (lastLoggedSkippedInstaAdKey != adKey) {
+                lastLoggedSkippedInstaAdKey = adKey
+                logReelCount("skipped: ad reel (label='${snapshot.adMatchedLabel}', identity=${snapshot.identity.normalizedKey()})")
+            }
+            return
+        }
+        lastLoggedSkippedInstaAdKey = null
 
         val currentIdentity = snapshot.identity
         if (currentIdentity.isEmpty) {
@@ -1795,6 +1874,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (lastCountedReelIdentity != null && currentIdentity.normalizedKey() == lastCountedReelIdentity!!.normalizedKey()) {
             pendingIdentityCandidate = null
             pendingIdentitySinceMs = 0L
+            lastLoggedDuplicateInstaKey = null
             if (pendingInitialReelCount) {
                 pendingInitialReelCount = false
                 logReelCount("skipped: same identity (${currentIdentity.normalizedKey()})")
@@ -1802,7 +1882,22 @@ class ScrollAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Candidate identity differs from lastCountedReelIdentity:
+        // Backward-scroll / recent-history duplicate protection (last 5 counted reels)
+        if (isDuplicateInRecentInstaIdentities(currentIdentity)) {
+            pendingIdentityCandidate = null
+            pendingIdentitySinceMs = 0L
+            pendingInitialReelCount = false
+            hasUnconsumedFingerSwipe = false
+            val dupKey = currentIdentity.normalizedKey()
+            if (lastLoggedDuplicateInstaKey != dupKey) {
+                lastLoggedDuplicateInstaKey = dupKey
+                logReelCount("skipped: already counted recently (backward scroll | identity=$dupKey)")
+            }
+            return
+        }
+        lastLoggedDuplicateInstaKey = null
+
+        // Candidate identity differs from lastCountedReelIdentity and recent history:
         // Require it to stay stable for IDENTITY_STABILITY_MS (400ms) before counting.
         if (pendingIdentityCandidate != currentIdentity || pendingIdentitySinceMs == 0L) {
             pendingIdentityCandidate = currentIdentity
@@ -1819,17 +1914,34 @@ class ScrollAccessibilityService : AccessibilityService() {
             pendingInitialReelCount = false
             pendingIdentityCandidate = null
             pendingIdentitySinceMs = 0L
-            tryCountReel(currentIdentity, reason)
+            tryCountReel(
+                identity = currentIdentity,
+                reason = reason,
+                isAd = snapshot.isAd,
+                adMatchedLabel = snapshot.adMatchedLabel
+            )
         }
     }
 
     /**
      * Authoritative Instagram Reels count gate.
-     * Enforces identity non-emptiness, duplicate protection, same-creator rules,
-     * finger-swipe requirement, and cooldown before delegating to incrementCountForPackage().
+     * Enforces ad skip, identity non-emptiness, recent-history duplicate protection,
+     * same-creator rules, finger-swipe requirement, and cooldown before delegating to incrementCountForPackage().
      */
-    private fun tryCountReel(identity: ReelIdentity, reason: CountTriggerReason) {
+    private fun tryCountReel(
+        identity: ReelIdentity,
+        reason: CountTriggerReason,
+        isAd: Boolean = false,
+        adMatchedLabel: String = ""
+    ) {
         val now = System.currentTimeMillis()
+        expireInstaIdentityHistoryIfNeeded(now)
+
+        if (isAd) {
+            hasUnconsumedFingerSwipe = false
+            logReelCount("skipped: ad reel (label='$adMatchedLabel', identity=${identity.normalizedKey()})")
+            return
+        }
 
         // 1. Empty identity check (never count if unreadable)
         if (identity.isEmpty) {
@@ -1842,6 +1954,13 @@ class ScrollAccessibilityService : AccessibilityService() {
         // 2. Exact same identity check (returning from comments, other app, or screen off)
         if (previous != null && identity.normalizedKey() == previous.normalizedKey()) {
             logReelCount("skipped: same identity (${identity.normalizedKey()})")
+            return
+        }
+
+        // 2b. Recent-history duplicate check (backward scroll through up to 5 reels)
+        if (isDuplicateInRecentInstaIdentities(identity)) {
+            hasUnconsumedFingerSwipe = false
+            logReelCount("skipped: already counted recently (backward scroll | identity=${identity.normalizedKey()})")
             return
         }
 
@@ -1858,7 +1977,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 return
             }
             if (!hasValidFingerSwipe) {
-                lastCountedReelIdentity = identity
+                updateLatestInstaCountedIdentity(identity)
                 logReelCount("skipped: same creator refinement, identity updated")
                 return
             }
@@ -1878,7 +1997,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
 
         // All checks passed -> count +1!
-        lastCountedReelIdentity = identity
+        recordInstaCountedIdentity(identity)
         lastInstagramCountTimeMs = now
         hasUnconsumedFingerSwipe = false
         updateLastScrollTime()
@@ -1889,6 +2008,47 @@ class ScrollAccessibilityService : AccessibilityService() {
         incrementCountForPackage(InstagramReelsConfig.PACKAGE_NAME)
     }
 
+    private fun expireInstaIdentityHistoryIfNeeded(now: Long) {
+        if (lastInstagramCountTimeMs > 0L &&
+            now - lastInstagramCountTimeMs >= InstagramReelsConfig.IDENTITY_HISTORY_EXPIRE_MS &&
+            (instaRecentCountedIdentities.isNotEmpty() || lastCountedReelIdentity != null)
+        ) {
+            instaRecentCountedIdentities.clear()
+            lastCountedReelIdentity = null
+            lastLoggedDuplicateInstaKey = null
+        }
+    }
+
+    private fun isDuplicateInRecentInstaIdentities(candidate: ReelIdentity): Boolean {
+        val candidateKey = candidate.normalizedKey()
+        return instaRecentCountedIdentities.any { existing ->
+            existing.normalizedKey() == candidateKey
+        }
+    }
+
+    private fun recordInstaCountedIdentity(identity: ReelIdentity) {
+        lastCountedReelIdentity = identity
+        val key = identity.normalizedKey()
+        val iter = instaRecentCountedIdentities.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().normalizedKey() == key) {
+                iter.remove()
+            }
+        }
+        instaRecentCountedIdentities.addLast(identity)
+        while (instaRecentCountedIdentities.size > InstagramReelsConfig.RECENT_IDENTITY_HISTORY_SIZE) {
+            instaRecentCountedIdentities.removeFirst()
+        }
+    }
+
+    private fun updateLatestInstaCountedIdentity(refined: ReelIdentity) {
+        lastCountedReelIdentity = refined
+        if (instaRecentCountedIdentities.isNotEmpty()) {
+            instaRecentCountedIdentities.removeLast()
+        }
+        instaRecentCountedIdentities.addLast(refined)
+    }
+
     private fun resetReelsRuntimeState(preserveLastCountedIdentity: Boolean) {
         pendingIdentityCandidate = null
         pendingIdentitySinceMs = 0L
@@ -1896,6 +2056,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         reelsMissingSinceMs = null
         pendingInitialReelCount = false
         hasUnconsumedFingerSwipe = false
+        lastLoggedSkippedInstaAdKey = null
+        lastLoggedDuplicateInstaKey = null
         lastScrollEventY = -1
         lastScrollEventX = -1
         lastScrollFromIndex = -1
@@ -1906,6 +2068,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
         if (!preserveLastCountedIdentity) {
             lastCountedReelIdentity = null
+            instaRecentCountedIdentities.clear()
         }
     }
 
@@ -2224,6 +2387,42 @@ class ScrollAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun enforceFocusModeIfNeeded(platform: SocialPlatform): Boolean {
+        if (!cachedFocusModeEnabled) return false
+        val now = System.currentTimeMillis()
+        if (now - lastFocusBlockTimeMs >= FOCUS_BLOCK_THROTTLE_MS) {
+            lastFocusBlockTimeMs = now
+            logReelCount("FocusMode: block (platform=${platform.logName})")
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            val blockMsg = com.example.utils.FocusModeMessages.PILL_BLOCK_MESSAGE
+            if (ScrollForegroundService.isRunning()) {
+                _focusBlockEvent.tryEmit(blockMsg)
+            } else {
+                android.widget.Toast.makeText(
+                    applicationContext,
+                    blockMsg,
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        when (platform) {
+            SocialPlatform.INSTAGRAM -> {
+                resetInstaOverlayTracking()
+                resetReelsRuntimeState(preserveLastCountedIdentity = true)
+            }
+            SocialPlatform.YOUTUBE -> {
+                resetYtOverlayTracking()
+                resetYtShortsRuntimeState(preserveLastCountedIdentity = true, reason = "focus_mode_block")
+                updateYtShortsActive(false)
+            }
+            SocialPlatform.FACEBOOK -> {
+                resetFbOverlayTracking()
+                resetFbReelsRuntimeState(preserveLastCountedIdentity = true, reason = "focus_mode_block")
+            }
+        }
+        return true
+    }
+
     private fun updateInstaOverlayOnSnapshot(
         isMatched: Boolean,
         isScrollEvent: Boolean,
@@ -2232,15 +2431,18 @@ class ScrollAccessibilityService : AccessibilityService() {
         debugMetrics: String,
         missReason: String,
         now: Long
-    ) {
+    ): Boolean {
         if (isMatched) {
+            if (enforceFocusModeIfNeeded(SocialPlatform.INSTAGRAM)) {
+                return true
+            }
             if (_overlayInstaReelsActive.value) {
                 instaOverlayPresentSinceMs = null
-                return
+                return false
             }
             if (platformOf(packageName) != SocialPlatform.INSTAGRAM) {
                 instaOverlayPresentSinceMs = null
-                return
+                return false
             }
             val presentSince = instaOverlayPresentSinceMs
             if (presentSince == null) {
@@ -2253,7 +2455,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             instaOverlayPresentSinceMs = null
             if (_overlayInstaReelsActive.value) {
                 // Ignore a single mid-swipe frame ONLY while scrolling inside an active full-screen pager
-                if (isScrollEvent && hasLargePlayerContainer) return
+                if (isScrollEvent && hasLargePlayerContainer) return false
                 hideOverlayForPlatform(
                     platform = SocialPlatform.INSTAGRAM,
                     reason = missReason,
@@ -2262,6 +2464,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 )
             }
         }
+        return false
     }
 
     private fun updateYtOverlayOnSnapshot(
@@ -2272,15 +2475,18 @@ class ScrollAccessibilityService : AccessibilityService() {
         debugMetrics: String,
         missReason: String,
         now: Long
-    ) {
+    ): Boolean {
         if (isMatched) {
+            if (enforceFocusModeIfNeeded(SocialPlatform.YOUTUBE)) {
+                return true
+            }
             if (_overlayYtShortsActive.value) {
                 ytOverlayPresentSinceMs = null
-                return
+                return false
             }
             if (platformOf(packageName) != SocialPlatform.YOUTUBE) {
                 ytOverlayPresentSinceMs = null
-                return
+                return false
             }
             val presentSince = ytOverlayPresentSinceMs
             if (presentSince == null) {
@@ -2293,7 +2499,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             ytOverlayPresentSinceMs = null
             if (_overlayYtShortsActive.value) {
                 // Ignore a single mid-swipe frame ONLY while scrolling inside a full-screen Shorts player
-                if (isScrollEvent && hasLargePlayerContainer) return
+                if (isScrollEvent && hasLargePlayerContainer) return false
                 hideOverlayForPlatform(
                     platform = SocialPlatform.YOUTUBE,
                     reason = missReason,
@@ -2302,6 +2508,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 )
             }
         }
+        return false
     }
 
     private fun updateFbOverlayOnSnapshot(
@@ -2312,15 +2519,18 @@ class ScrollAccessibilityService : AccessibilityService() {
         debugMetrics: String,
         missReason: String,
         now: Long
-    ) {
+    ): Boolean {
         if (isMatched) {
+            if (enforceFocusModeIfNeeded(SocialPlatform.FACEBOOK)) {
+                return true
+            }
             if (_overlayFbReelsActive.value) {
                 fbOverlayPresentSinceMs = null
-                return
+                return false
             }
             if (platformOf(packageName) != SocialPlatform.FACEBOOK) {
                 fbOverlayPresentSinceMs = null
-                return
+                return false
             }
             val presentSince = fbOverlayPresentSinceMs
             if (presentSince == null) {
@@ -2333,7 +2543,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             fbOverlayPresentSinceMs = null
             if (_overlayFbReelsActive.value) {
                 // Ignore a single mid-swipe frame ONLY while scrolling inside a full-screen Reels container
-                if (isScrollEvent && hasLargePlayerContainer) return
+                if (isScrollEvent && hasLargePlayerContainer) return false
                 hideOverlayForPlatform(
                     platform = SocialPlatform.FACEBOOK,
                     reason = missReason,
@@ -2342,6 +2552,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 )
             }
         }
+        return false
     }
 
     private fun onLeftSupportedApps(pkg: String, reason: String = "other app", elapsedMs: Long = 0L) {
@@ -2805,7 +3016,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 debugMetrics = metrics
             )
         } else {
-            updateInstaOverlayOnSnapshot(
+            val blockedByFocus = updateInstaOverlayOnSnapshot(
                 isMatched = snapshot.isOverlayReelsVisible,
                 isScrollEvent = isScrollEvent,
                 hasLargePlayerContainer = hasLargePlayerContainer,
@@ -2814,6 +3025,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 missReason = snapshot.debugReason,
                 now = now
             )
+            if (blockedByFocus) return
         }
 
         if (isScrollEvent && reelsState == ReelsState.ACTIVE && !snapshot.isReelsLayout) {
@@ -2859,7 +3071,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 debugMetrics = metrics
             )
         } else {
-            updateYtOverlayOnSnapshot(
+            val blockedByFocus = updateYtOverlayOnSnapshot(
                 isMatched = snapshot.isShortsLayout,
                 isScrollEvent = isScrollEvent,
                 hasLargePlayerContainer = hasLargePlayerContainer,
@@ -2868,6 +3080,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 missReason = snapshot.debugReason,
                 now = now
             )
+            if (blockedByFocus) return
         }
 
         // On scroll events while ACTIVE, never treat a mid-swipe frame as layout exit
@@ -2946,6 +3159,12 @@ class ScrollAccessibilityService : AccessibilityService() {
         ytMissingSinceMs = null
         updateLastScrollTime()
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && scroll.scrollDeltaY < 0) {
+            logReelCount(
+                "backward swipe detected (platform=youtube, scrollDeltaY=${scroll.scrollDeltaY}, useForSkip=${YouTubeShortsConfig.USE_SCROLL_DIRECTION_FOR_SKIP})"
+            )
+        }
+
         // Restart pending identity cycle for the new swipe
         startYtPendingCycle("scroll_hint(${sourceViewId.ifEmpty { "unknown" }})", now)
 
@@ -3005,11 +3224,22 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     private fun transitionYtToActive(snapshot: YtShortsLayoutSnapshot, now: Long) {
+        expireYtIdentityHistoryIfNeeded(now)
         ytShortsState = ReelsState.ACTIVE
         ytPresentSinceMs = null
         ytMissingSinceMs = null
         updateYtShortsActive(true)
         updateLastScrollTime()
+
+        if (snapshot.isAd) {
+            val adKey = "${snapshot.adMatchedLabel}|${snapshot.identity.normalizedKey()}"
+            lastLoggedSkippedYtAdKey = adKey
+            logReelCount(
+                "yt state INACTIVE -> ACTIVE (ad skipped: label='${snapshot.adMatchedLabel}' | handle=${snapshot.identity.channel.ifEmpty { "none" }} | ${snapshot.debugReason})"
+            )
+            return
+        }
+        lastLoggedSkippedYtAdKey = null
 
         val seedIdentity = if (!snapshot.identity.isEmpty && !isDuplicateInRecentYtIdentities(snapshot.identity)) {
             snapshot.identity
@@ -3028,6 +3258,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         ytShortsState = ReelsState.INACTIVE
         ytPresentSinceMs = null
         ytMissingSinceMs = null
+        lastLoggedSkippedYtAdKey = null
         stopYtPendingCycle()
         updateYtShortsActive(false)
         if (_overlayYtShortsActive.value) {
@@ -3044,11 +3275,29 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     /**
      * Called on accessibility snapshots while Shorts is ACTIVE.
+     * - Skips ads without starting a count cycle.
      * - If a late caption arrives for the currently counted handle, updates key silently.
      * - If a brand-new handle appears while not pending (e.g. swipe without scroll event),
      *   starts the 100ms pending cycle so it resolves deterministically in the detection loop.
      */
     private fun onYtActiveSnapshotObserved(snapshot: YtShortsLayoutSnapshot, now: Long) {
+        expireYtIdentityHistoryIfNeeded(now)
+
+        if (snapshot.isAd) {
+            if (ytPendingCount) {
+                stopYtPendingCycle()
+            }
+            val adKey = "${snapshot.adMatchedLabel}|${snapshot.identity.normalizedKey()}"
+            if (lastLoggedSkippedYtAdKey != adKey) {
+                lastLoggedSkippedYtAdKey = adKey
+                logReelCount(
+                    "yt skipped: ad (label='${snapshot.adMatchedLabel}') | handle=${snapshot.identity.channel.ifEmpty { "none" }}"
+                )
+            }
+            return
+        }
+        lastLoggedSkippedYtAdKey = null
+
         val currentIdentity = snapshot.identity
         if (currentIdentity.isEmpty) return
 
@@ -3112,11 +3361,25 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
 
         val waitMs = currentYtPendingWaitMs(now)
+        expireYtIdentityHistoryIfNeeded(now)
 
         // If layout matched on this poll, clear any transient missing timer
         if (snapshot.isShortsLayout) {
             ytMissingSinceMs = null
         }
+
+        if (snapshot.isAd) {
+            val adKey = "${snapshot.adMatchedLabel}|${snapshot.identity.normalizedKey()}"
+            if (lastLoggedSkippedYtAdKey != adKey) {
+                lastLoggedSkippedYtAdKey = adKey
+                logReelCount(
+                    "yt skipped: ad (label='${snapshot.adMatchedLabel}') | handle=${snapshot.identity.channel.ifEmpty { "none" }} | waitMs=$waitMs"
+                )
+            }
+            stopYtPendingCycle()
+            return
+        }
+        lastLoggedSkippedYtAdKey = null
 
         val identity = snapshot.identity
 
@@ -3138,14 +3401,14 @@ class ScrollAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Case 3: Identity is already in last 3 counted identities
+        // Case 3: Identity is already in last 5 counted identities (backward scroll / duplicate)
         if (isDuplicateInRecentYtIdentities(identity)) {
             ytStableIdentity = null
             ytStableSinceMs = 0L
             val waitingForNewSwipeReel = ytPendingReason.startsWith("scroll_hint")
             if (!(waitingForNewSwipeReel && waitMs < YouTubeShortsConfig.PENDING_MAX_WAIT_MS)) {
                 logReelCount(
-                    "yt skipped: duplicate in last ${YouTubeShortsConfig.RECENT_IDENTITY_HISTORY_SIZE} identities | handle=${identity.channel} | caption=${identity.captionStatusLabel()} | key=${identity.normalizedKey()} | topFrac=${identity.formatTopFrac()} (stableMs=0, waitMs=$waitMs)"
+                    "yt skipped: already counted recently (last ${YouTubeShortsConfig.RECENT_IDENTITY_HISTORY_SIZE}) | handle=${identity.channel} | caption=${identity.captionStatusLabel()} | key=${identity.normalizedKey()} | topFrac=${identity.formatTopFrac()} (stableMs=0, waitMs=$waitMs)"
                 )
                 stopYtPendingCycle()
             }
@@ -3236,6 +3499,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         triggerReason: String
     ) {
         val now = System.currentTimeMillis()
+        expireYtIdentityHistoryIfNeeded(now)
         recordYtCountedIdentity(identity)
         lastYtCountTimeMs = now
         stopYtPendingCycle()
@@ -3253,6 +3517,16 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun expireYtIdentityHistoryIfNeeded(now: Long) {
+        if (lastYtCountTimeMs > 0L &&
+            now - lastYtCountTimeMs >= YouTubeShortsConfig.IDENTITY_HISTORY_EXPIRE_MS &&
+            (ytRecentCountedIdentities.isNotEmpty() || lastCountedYtShortIdentity != null)
+        ) {
+            ytRecentCountedIdentities.clear()
+            lastCountedYtShortIdentity = null
+        }
+    }
+
     private fun isDuplicateInRecentYtIdentities(candidate: YtShortIdentity): Boolean {
         val candidateKey = candidate.normalizedKey()
         return ytRecentCountedIdentities.any { existing ->
@@ -3263,6 +3537,13 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun recordYtCountedIdentity(identity: YtShortIdentity) {
         lastCountedYtShortIdentity = identity
+        val key = identity.normalizedKey()
+        val iter = ytRecentCountedIdentities.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().normalizedKey() == key) {
+                iter.remove()
+            }
+        }
         ytRecentCountedIdentities.addLast(identity)
         while (ytRecentCountedIdentities.size > YouTubeShortsConfig.RECENT_IDENTITY_HISTORY_SIZE) {
             ytRecentCountedIdentities.removeFirst()
@@ -3287,6 +3568,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         ytPresentSinceMs = null
         ytMissingSinceMs = null
         lastYtScrollHintTimeMs = 0L
+        lastLoggedSkippedYtAdKey = null
         if (ytShortsState != ReelsState.INACTIVE) {
             ytShortsState = ReelsState.INACTIVE
             updateYtShortsActive(false)
@@ -3486,7 +3768,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 debugMetrics = metrics
             )
         } else {
-            updateFbOverlayOnSnapshot(
+            val blockedByFocus = updateFbOverlayOnSnapshot(
                 isMatched = isFbOverlayMatched,
                 isScrollEvent = isScrollEvent,
                 hasLargePlayerContainer = hasLargePlayerContainer,
@@ -3495,6 +3777,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 missReason = snapshot.debugReason,
                 now = now
             )
+            if (blockedByFocus) return
         }
 
         // FREEZE state when comments panel, share sheet, or bottom sheet is open
@@ -3522,6 +3805,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 }
             } else {
                 // Already ACTIVE
+                expireFbIdentityHistoryIfNeeded(now)
                 if (snapshot.isAd) {
                     if (fbPendingCount) {
                         val waitMs = now - fbPendingStartedAtMs
@@ -3588,6 +3872,11 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
         fbMissingSinceMs = null
         updateLastScrollTime()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && scroll.scrollDeltaY < 0) {
+            logReelCount(
+                "backward swipe detected (platform=facebook, scrollDeltaY=${scroll.scrollDeltaY}, useForSkip=${FacebookReelsConfig.USE_SCROLL_DIRECTION_FOR_SKIP})"
+            )
+        }
         startFbPendingCycle(
             reason = "scroll_hint(src=$sourceLabel)",
             now = now,
@@ -3599,6 +3888,7 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     private fun transitionFbToActive(snapshot: FbReelsLayoutSnapshot, now: Long) {
         if (fbReelsState == ReelsState.ACTIVE) return
+        expireFbIdentityHistoryIfNeeded(now)
         fbReelsState = ReelsState.ACTIVE
         fbIsFrozen = false
         fbPresentSinceMs = null
@@ -3712,6 +4002,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         }
 
         val waitMs = now - fbPendingStartedAtMs
+        expireFbIdentityHistoryIfNeeded(now)
 
         if (snapshot.isSheetFrozen) {
             enterFbFrozenState(snapshot.freezeReason)
@@ -3729,7 +4020,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             fbMissingSinceMs = null
         }
 
-        // Skip ads on exact match ("Sponsored" or "Ad" ONLY)
+        // Skip ads on multilingual exact/delimited match
         if (snapshot.isAd) {
             logReelCount(
                 "fb skipped: ad reel (exact match='${snapshot.adMatchedLabel}') | " +
@@ -3783,7 +4074,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Duplicate protection against last 3 counted identities
+        // Duplicate protection against last 5 counted identities (backward scroll)
         if (isInRecentFbIdentities(identity)) {
             if (fbPendingReason.startsWith("scroll_hint") && waitMs < FacebookReelsConfig.PENDING_MAX_WAIT_MS) {
                 // Old reel still settling out after swipe hint; keep polling for new reel
@@ -3792,7 +4083,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 return
             }
             logReelCount(
-                "fb skipped: duplicate in last ${FacebookReelsConfig.RECENT_IDENTITY_HISTORY_SIZE} identities | " +
+                "fb skipped: already counted recently (last ${FacebookReelsConfig.RECENT_IDENTITY_HISTORY_SIZE}) | " +
                     "author=${identity.author} | authorPattern=${identity.authorPattern} | " +
                     "caption=${identity.captionStatusLabel()} | key=${identity.normalizedKey()} | " +
                     "topFrac=${identity.formatTopFrac()} (waitMs=$waitMs)"
@@ -3859,6 +4150,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         waitMs: Long,
         reason: String
     ) {
+        expireFbIdentityHistoryIfNeeded(now)
         recordRecentFbIdentity(identity)
         lastCountedFbReelIdentity = identity
         lastFbCountTimeMs = now
@@ -3873,6 +4165,16 @@ class ScrollAccessibilityService : AccessibilityService() {
         )
         incrementCountForPackage(packageName)
         checkFbDailyLimitIfNeeded(packageName)
+    }
+
+    private fun expireFbIdentityHistoryIfNeeded(now: Long) {
+        if (lastFbCountTimeMs > 0L &&
+            now - lastFbCountTimeMs >= FacebookReelsConfig.IDENTITY_HISTORY_EXPIRE_MS &&
+            (fbRecentCountedIdentities.isNotEmpty() || lastCountedFbReelIdentity != null)
+        ) {
+            fbRecentCountedIdentities.clear()
+            lastCountedFbReelIdentity = null
+        }
     }
 
     private fun recordRecentFbIdentity(identity: FbReelIdentity) {
@@ -3986,7 +4288,10 @@ class ScrollAccessibilityService : AccessibilityService() {
     }
 
     private fun triggerRoastNotification() {
-        val message = com.example.utils.MotivationalMessages.getRandomRoastingMessage()
+        val hour = com.example.utils.RoastMessages.currentHour()
+        val bucket = com.example.utils.RoastMessages.bucketFor(hour)
+        val roast = com.example.utils.RoastMessages.pickForHour(hour)
+        logReelCount("Roast: bucket=$bucket hour=$hour")
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
 
         val channelId = "scroll_guardian_alert_channel"
@@ -4007,16 +4312,10 @@ class ScrollAccessibilityService : AccessibilityService() {
             android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-        val title = if (hour in 22..23 || hour in 0..5) {
-            "🚨 GO TO SLEEP!"
-        } else {
-            "⚠️ SCROLL WARNING!"
-        }
-
         val notification = androidx.core.app.NotificationCompat.Builder(this, channelId)
-            .setContentTitle(title)
-            .setContentText(message)
+            .setContentTitle(roast.title)
+            .setContentText(roast.message)
+            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(roast.message))
             .setSmallIcon(com.example.R.mipmap.ic_launcher)
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(pendingIntent)
@@ -4081,6 +4380,29 @@ class ScrollAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             repository.preferencesManager.vibrationsEnabledFlow.collect { enabled ->
                 cachedVibrationsEnabled = enabled
+            }
+        }
+        serviceScope.launch {
+            repository.preferencesManager.focusModeEnabledFlow.collect { enabled ->
+                val turnedOn = enabled && !cachedFocusModeEnabled
+                cachedFocusModeEnabled = enabled
+                if (turnedOn) {
+                    val activePlatform = when {
+                        _overlayInstaReelsActive.value || reelsState == ReelsState.ACTIVE ||
+                            (isSameSupportedPlatform(_currentApp.value, InstagramReelsConfig.PACKAGE_NAME) && instaOverlayPresentSinceMs != null) ->
+                            SocialPlatform.INSTAGRAM
+                        _overlayYtShortsActive.value || ytShortsState == ReelsState.ACTIVE ||
+                            (isSameSupportedPlatform(_currentApp.value, YouTubeShortsConfig.PACKAGE_NAME) && ytOverlayPresentSinceMs != null) ->
+                            SocialPlatform.YOUTUBE
+                        _overlayFbReelsActive.value || fbReelsState == ReelsState.ACTIVE ||
+                            (isSameSupportedPlatform(_currentApp.value, FacebookReelsConfig.PACKAGE_MAIN) && fbOverlayPresentSinceMs != null) ->
+                            SocialPlatform.FACEBOOK
+                        else -> null
+                    }
+                    if (activePlatform != null) {
+                        enforceFocusModeIfNeeded(activePlatform)
+                    }
+                }
             }
         }
         serviceScope.launch {
@@ -4204,9 +4526,13 @@ class ScrollAccessibilityService : AccessibilityService() {
         private const val TAG_TREE_DUMP = "TreeDump"
         private const val TAG_REEL_COUNT = "ReelCount"
         private const val TAG_SERVICE = "ScrollService"
+        private const val FOCUS_BLOCK_THROTTLE_MS = 1500L
 
         @Volatile
         private var activeInstance: ScrollAccessibilityService? = null
+
+        private val _focusBlockEvent = MutableSharedFlow<String>(extraBufferCapacity = 4)
+        val focusBlockEvent: SharedFlow<String> = _focusBlockEvent.asSharedFlow()
 
         private val _currentApp = MutableStateFlow("")
         val currentApp: StateFlow<String> = _currentApp.asStateFlow()

@@ -106,22 +106,6 @@ object MotivationalMessages {
 
     private var lastIndex = -1
 
-    val roastingMessages = listOf(
-        "Are you serious? Still scrolling? Your brain is officially soup! 🧠🍲",
-        "Oh look, a professional scroll athlete! Too bad there's no Olympic medal for wasting time. 🏅🤡",
-        "Your future self is crying in a corner right now. Close the app! 😭📱",
-        "Breaking news: The world didn't end because you closed Instagram. Try it! 🌍🛑",
-        "You've scrolled past your limit. Your fingers must be more jacked than your brain by now. 💪🤡",
-        "Congratulations! You just won the award for 'Most Dopamine-Addicted Thumb'. 🏆🐒",
-        "Stop scrolling like your life depends on it. Spoiler: It doesn't. 🤫🛑",
-        "Are we waiting for the algorithm to pay your rent? Close it! 💸🙄",
-        "Your attention span is now shorter than a goldfish's. Put. The. Phone. Down! 🐠🕒",
-        "Just one more scroll, right? Said the person who's been doing this for 3 hours. 🤡🤥",
-        "If scrolling burned calories, you'd be a supermodel. Sadly, it just burns your time. 🤷‍♂️🔥"
-    )
-
-    private var lastRoastIndex = -1
-
     fun getRandomMessage(): String {
         var index = (messages.indices).random()
         while (index == lastIndex && messages.size > 1) {
@@ -132,11 +116,6 @@ object MotivationalMessages {
     }
 
     fun getRandomRoastingMessage(): String {
-        var index = (roastingMessages.indices).random()
-        while (index == lastRoastIndex && roastingMessages.size > 1) {
-            index = (roastingMessages.indices).random()
-        }
-        lastRoastIndex = index
-        return roastingMessages[index]
+        return RoastMessages.pickForNow().message
     }
 }

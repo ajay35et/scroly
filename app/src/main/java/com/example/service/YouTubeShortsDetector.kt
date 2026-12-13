@@ -3,6 +3,7 @@ package com.example.service
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.utils.AdLabels
 import java.util.Locale
 import kotlin.math.abs
 
@@ -103,7 +104,9 @@ object YouTubeShortsConfig {
     const val IDENTITY_STABILITY_MS = 300L
     const val PENDING_MAX_WAIT_MS = 2000L
     const val LATE_CAPTION_WINDOW_MS = 1000L
-    const val RECENT_IDENTITY_HISTORY_SIZE = 3
+    const val RECENT_IDENTITY_HISTORY_SIZE = 5
+    const val IDENTITY_HISTORY_EXPIRE_MS = 30 * 60_000L
+    const val USE_SCROLL_DIRECTION_FOR_SKIP = false
     const val COUNT_COOLDOWN_MS = 700L
     const val TREE_SCAN_MIN_INTERVAL_MS = 100L
     const val NON_SHORTS_LOG_THROTTLE_MS = 2000L
@@ -212,6 +215,8 @@ data class YtShortsLayoutSnapshot(
     val hasFullScreenPlayer: Boolean = false,
     val hasYoutubeLogo: Boolean = false,
     val selectedNonShortsTab: String = "",
+    val isAd: Boolean = false,
+    val adMatchedLabel: String = "",
     val rightColumn: YtRightColumnAnalysis,
     val identity: YtShortIdentity,
     val nodesVisited: Int = 0,
@@ -265,6 +270,8 @@ object YouTubeShortsDetector {
         var hasVisibleEditText = false
         var hasBlockingSheet = false
         var hasYoutubeLogo = false
+        var isAd = false
+        var adMatchedLabel = ""
         var bestPlayerWFrac = 0f
         var bestPlayerHFrac = 0f
         var bestPlayerArea = 0f
@@ -412,6 +419,8 @@ object YouTubeShortsDetector {
             hasFullScreenPlayer = hasFullScreenPlayer,
             hasYoutubeLogo = state.hasYoutubeLogo,
             selectedNonShortsTab = selectedNonShortsTab,
+            isAd = state.isAd,
+            adMatchedLabel = state.adMatchedLabel,
             rightColumn = rightColumn,
             identity = identity,
             nodesVisited = state.nodesVisited,
@@ -438,6 +447,7 @@ object YouTubeShortsDetector {
                 "reelRecyclerVisible=${snapshot.hasReelRecycler} | " +
                 "hasFullScreenPlayer=${snapshot.hasFullScreenPlayer} | " +
                 "${snapshot.overlayDebugMetrics()} | " +
+                "isAd=${snapshot.isAd}(${snapshot.adMatchedLabel.ifEmpty { "none" }}) | " +
                 "hasBlockingSheet=${snapshot.hasBlockingSheet} | " +
                 "hasVisibleEditText=${snapshot.hasVisibleEditText}"
         )
@@ -644,6 +654,19 @@ object YouTubeShortsDetector {
 
                             val completelyOnScreen = rect.left >= 0 && rect.top >= 0 &&
                                 rect.right <= screenW && rect.bottom <= screenH
+
+                            if (!state.isAd &&
+                                completelyOnScreen &&
+                                leftFrac < 0.75f &&
+                                topFrac >= 0.45f &&
+                                bottomFrac <= 0.98f
+                            ) {
+                                val adLabel = AdLabels.matchAdLabel(text, desc)
+                                if (adLabel != null) {
+                                    state.isAd = true
+                                    state.adMatchedLabel = adLabel
+                                }
+                            }
 
                             if (completelyOnScreen && topFrac >= YouTubeShortsConfig.BOTTOM_BAR_MIN_TOP_FRAC) {
                                 if (clickable) {
@@ -1317,7 +1340,7 @@ object YouTubeShortsDetector {
         if (clean.contains("subscribe")) return "subscribe"
         if (clean.contains("join this channel")) return "join_channel"
         if (clean.contains("auto-dubbed")) return "auto_dubbed"
-        if (clean.contains("sponsored")) return "sponsored"
+        if (clean.contains("sponsored") || AdLabels.matchAdLabel(raw, "") != null) return "sponsored"
         if (PURE_NUMBER_REGEX.matches(clean) || TIMESTAMP_REGEX.matches(clean)) return "numeric"
         if (clean == "join" ||
             clean == "shorts" ||

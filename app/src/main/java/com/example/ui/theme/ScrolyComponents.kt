@@ -409,19 +409,25 @@ fun GoldLockBadge(
 fun ScrolySwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
         modifier = modifier,
+        enabled = enabled,
         colors = SwitchDefaults.colors(
             checkedThumbColor = OnGoldDark,
             checkedTrackColor = GoldPrimary,
             checkedBorderColor = GoldPrimary,
             uncheckedThumbColor = TextWarmGrey,
             uncheckedTrackColor = WarmCardSubtle,
-            uncheckedBorderColor = GlassStrokeMedium
+            uncheckedBorderColor = GlassStrokeMedium,
+            disabledCheckedThumbColor = OnGoldDark.copy(alpha = 0.5f),
+            disabledCheckedTrackColor = GoldPrimary.copy(alpha = 0.4f),
+            disabledUncheckedThumbColor = TextWarmGrey.copy(alpha = 0.5f),
+            disabledUncheckedTrackColor = WarmCardSubtle.copy(alpha = 0.5f)
         )
     )
 }

@@ -65,6 +65,10 @@ class PreferencesManager(private val context: Context) {
         // App Updates
         val BETA_UPDATES_ENABLED = booleanPreferencesKey("betaUpdatesEnabled")
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
+
+        // Long Scroll Alert & Focus Mode
+        val LONG_SCROLL_ALERT_ENABLED = booleanPreferencesKey("long_scroll_alert_enabled")
+        val FOCUS_MODE_ENABLED = booleanPreferencesKey("focus_mode_enabled")
     }
 
     val userNameFlow: Flow<String> = context.dataStore.data.map { preferences ->
@@ -414,6 +418,26 @@ class PreferencesManager(private val context: Context) {
     suspend fun setLastUpdateCheckMs(timestampMs: Long) {
         context.dataStore.edit { preferences ->
             preferences[LAST_UPDATE_CHECK_MS] = timestampMs
+        }
+    }
+
+    val longScrollAlertEnabledFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[LONG_SCROLL_ALERT_ENABLED] ?: true
+    }
+
+    suspend fun setLongScrollAlertEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[LONG_SCROLL_ALERT_ENABLED] = enabled
+        }
+    }
+
+    val focusModeEnabledFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[FOCUS_MODE_ENABLED] ?: false
+    }
+
+    suspend fun setFocusModeEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[FOCUS_MODE_ENABLED] = enabled
         }
     }
 }

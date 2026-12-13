@@ -1,12 +1,24 @@
 package com.example.ui.screens
 
+import android.content.Context
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.widget.Toast
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,6 +48,7 @@ import androidx.compose.material.icons.rounded.Facebook
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.NaturePeople
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PieChart
@@ -48,6 +61,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -66,8 +81,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -75,6 +94,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ScrollApplication
@@ -128,6 +148,9 @@ import com.example.ui.theme.WarmObsidianBg
 import com.example.ui.theme.WinGreen
 import com.example.ui.theme.WinGreenChipBg
 import com.example.ui.theme.YoutubeColor
+import com.example.utils.FocusModeMessages
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.max
@@ -149,6 +172,9 @@ fun DashboardScreen(
     val allScrolls by repository.allDailyScrolls.collectAsState(initial = emptyList())
     val dailyGoal by repository.preferencesManager.dailyGoalFlow.collectAsState(initial = 200)
     val dailyProtectionEnabled by repository.preferencesManager.dailyProtectionEnabledFlow.collectAsState(initial = true)
+    val focusModeState by repository.preferencesManager.focusModeEnabledFlow.collectAsState(initial = null)
+    val soundEnabled by repository.preferencesManager.soundEnabledFlow.collectAsState(initial = true)
+    val vibrationsEnabled by repository.preferencesManager.vibrationsEnabledFlow.collectAsState(initial = true)
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "Scroly User")
     val userAvatarUri by repository.preferencesManager.userAvatarUriFlow.collectAsState(initial = "")
     val leaderboardJoined by repository.preferencesManager.leaderboardJoinedFlow.collectAsState(initial = false)
@@ -157,6 +183,7 @@ fun DashboardScreen(
 
     var showProfileDialog by remember { mutableStateOf(false) }
     var showLockSheet by remember { mutableStateOf(false) }
+    var animateFocusBlockEnter by remember { mutableStateOf(false) }
 
     var homeHighlights by remember { mutableStateOf<HomeHighlights?>(null) }
     var highlightsLoading by remember { mutableStateOf(false) }
@@ -328,13 +355,18 @@ fun DashboardScreen(
                     .widthIn(max = 600.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Top bar: Greeting + Avatar
+                // Top bar: Greeting + Avatar & Focus Lock
+                val isFocusModeOn = focusModeState == true
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(top = 2.dp)
+                    ) {
                         Text(
                             text = "Today",
                             style = MaterialTheme.typography.headlineLarge,
@@ -350,7 +382,7 @@ fun DashboardScreen(
                         )
                     }
 
-                    // Update icon (when postponed/minimized) + Clickable profile avatar
+                    // Update icon (when postponed/minimized) + Clickable profile avatar + Focus Mode lock below avatar
                     val initials = remember(userName) {
                         userName.split(" ")
                             .mapNotNull { it.firstOrNull()?.uppercaseChar() }
@@ -359,43 +391,112 @@ fun DashboardScreen(
                             .ifEmpty { "SG" }
                     }
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        UpdateDownloadIcon()
-
                         Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(WarmCardSurface.copy(alpha = 0.75f))
-                                .border(1.5.dp, GoldPrimary.copy(alpha = 0.7f), CircleShape)
-                                .testTag("profile_avatar_button")
-                                .clickable { showProfileDialog = true },
+                            modifier = Modifier.height(44.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (userAvatarUri.isNotEmpty()) {
-                                Text(text = userAvatarUri, fontSize = 20.sp)
-                            } else {
-                                Text(
-                                    text = initials,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = GoldPrimary
-                                )
+                            UpdateDownloadIcon()
+                        }
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(WarmCardSurface.copy(alpha = 0.75f))
+                                    .border(1.5.dp, GoldPrimary.copy(alpha = 0.7f), CircleShape)
+                                    .testTag("profile_avatar_button")
+                                    .clickable { showProfileDialog = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (userAvatarUri.isNotEmpty()) {
+                                    Text(text = userAvatarUri, fontSize = 20.sp)
+                                } else {
+                                    Text(
+                                        text = initials,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = GoldPrimary
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(2.dp))
+
+                            IconButton(
+                                onClick = {
+                                    val nextState = !isFocusModeOn
+                                    animateFocusBlockEnter = nextState
+                                    coroutineScope.launch {
+                                        repository.preferencesManager.setFocusModeEnabled(nextState)
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        if (nextState) FocusModeMessages.TOGGLE_ON_TOAST else FocusModeMessages.TOGGLE_OFF_TOAST,
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    if (vibrationsEnabled) {
+                                        triggerFocusHaptic(context, nextState)
+                                    }
+                                    if (soundEnabled) {
+                                        coroutineScope.launch(Dispatchers.Default) {
+                                            playFocusToggleSound(nextState)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("focus_mode_toggle")
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isFocusModeOn) GoldPrimary.copy(alpha = 0.24f)
+                                            else WarmCardSurface.copy(alpha = 0.55f)
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (isFocusModeOn) GoldPrimary.copy(alpha = 0.8f) else GlassStrokeSoft,
+                                            shape = CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isFocusModeOn) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                                        contentDescription = if (isFocusModeOn) "Disable Focus Mode" else "Enable Focus Mode",
+                                        tint = if (isFocusModeOn) GoldPrimary else TextWarmGrey,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(22.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                // HERO ELEMENT: Progress Ring with Bouncing Pink Brain Mascot
-                MascotProgressRing(
-                    progress = rawRatio,
-                    mood = mascotMood,
-                    size = 212.dp,
-                    showCrown = false
-                )
+                // HERO ELEMENT: Progress Ring with Bouncing Pink Brain Mascot + Focus Mode Red Block Sign
+                Box(
+                    contentAlignment = Alignment.Center
+                ) {
+                    MascotProgressRing(
+                        progress = rawRatio,
+                        mood = mascotMood,
+                        size = 212.dp,
+                        showCrown = false
+                    )
+                    FocusBlockOverlay(
+                        visible = isFocusModeOn,
+                        animateOnAppear = animateFocusBlockEnter,
+                        size = 212.dp
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
@@ -1171,5 +1272,146 @@ fun getAchievementIconAndColor(badgeId: String): Pair<ImageVector, Color> {
         badgeId.contains("morning", ignoreCase = true) || badgeId.contains("early", ignoreCase = true) -> Icons.Rounded.LightMode to WarmCream
         badgeId.contains("shield", ignoreCase = true) -> Icons.Rounded.Shield to InfoCyan
         else -> Icons.Rounded.Star to GoldPrimary
+    }
+}
+
+@Composable
+private fun FocusBlockOverlay(
+    visible: Boolean,
+    animateOnAppear: Boolean,
+    size: Dp
+) {
+    var keepInComposition by remember { mutableStateOf(visible) }
+    val scaleAnim = remember { Animatable(if (visible && !animateOnAppear) 1f else 0.4f) }
+    val alphaAnim = remember { Animatable(if (visible && !animateOnAppear) 1f else 0f) }
+    val shakeAnim = remember { Animatable(0f) }
+
+    LaunchedEffect(visible) {
+        if (visible) {
+            keepInComposition = true
+            if (animateOnAppear) {
+                scaleAnim.snapTo(0.35f)
+                alphaAnim.snapTo(0f)
+                shakeAnim.snapTo(0f)
+                coroutineScope {
+                    launch {
+                        alphaAnim.animateTo(1f, animationSpec = tween(durationMillis = 260))
+                    }
+                    launch {
+                        scaleAnim.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = 0.52f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                    }
+                    launch {
+                        delay(120L)
+                        val shakes = listOf(10f, -10f, 7f, -5f, 3f, 0f)
+                        for (offset in shakes) {
+                            shakeAnim.animateTo(offset, tween(durationMillis = 42))
+                        }
+                    }
+                }
+            } else {
+                scaleAnim.snapTo(1f)
+                alphaAnim.snapTo(1f)
+                shakeAnim.snapTo(0f)
+            }
+        } else if (keepInComposition) {
+            alphaAnim.animateTo(0f, animationSpec = tween(durationMillis = 350))
+            keepInComposition = false
+        }
+    }
+
+    if (!keepInComposition) return
+
+    Canvas(
+        modifier = Modifier
+            .size(size)
+            .graphicsLayer {
+                scaleX = scaleAnim.value
+                scaleY = scaleAnim.value
+                alpha = alphaAnim.value
+                translationX = shakeAnim.value
+            }
+    ) {
+        val radius = this.size.minDimension * 0.34f
+        val strokeW = (this.size.minDimension * 0.082f).coerceAtLeast(4.dp.toPx())
+        val cx = this.size.width / 2f
+        val cy = this.size.height / 2f
+        val blockRed = Color(0xFFEF4444)
+
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.28f),
+            radius = radius + strokeW * 0.55f,
+            center = Offset(cx, cy),
+            style = Stroke(width = strokeW * 1.35f)
+        )
+
+        drawCircle(
+            color = blockRed.copy(alpha = 0.14f),
+            radius = radius,
+            center = Offset(cx, cy)
+        )
+
+        drawCircle(
+            color = blockRed,
+            radius = radius,
+            center = Offset(cx, cy),
+            style = Stroke(width = strokeW)
+        )
+
+        val d = (radius - strokeW * 0.25f) * 0.7071f
+        drawLine(
+            color = blockRed,
+            start = Offset(cx - d, cy - d),
+            end = Offset(cx + d, cy + d),
+            strokeWidth = strokeW,
+            cap = StrokeCap.Butt
+        )
+    }
+}
+
+private fun triggerFocusHaptic(context: Context, turningOn: Boolean) {
+    try {
+        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            vm?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+        if (vibrator != null && vibrator.hasVibrator()) {
+            val duration = if (turningOn) 40L else 22L
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(duration)
+            }
+        }
+    } catch (_: Exception) {
+    }
+}
+
+private suspend fun playFocusToggleSound(turningOn: Boolean) {
+    var toneGen: ToneGenerator? = null
+    try {
+        toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, if (turningOn) 55 else 38)
+        if (turningOn) {
+            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 160)
+            delay(200L)
+        } else {
+            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 110)
+            delay(150L)
+        }
+    } catch (_: Exception) {
+    } finally {
+        try {
+            toneGen?.release()
+        } catch (_: Exception) {
+        }
     }
 }

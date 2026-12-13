@@ -2,6 +2,7 @@ package com.example.service
 
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.utils.AdLabels
 import java.util.Locale
 import kotlin.math.abs
 
@@ -89,7 +90,9 @@ object FacebookReelsConfig {
     const val IDENTITY_STABILITY_MS = 300L
     const val PENDING_MAX_WAIT_MS = 2000L
     const val LATE_CAPTION_WINDOW_MS = 1000L
-    const val RECENT_IDENTITY_HISTORY_SIZE = 3
+    const val RECENT_IDENTITY_HISTORY_SIZE = 5
+    const val IDENTITY_HISTORY_EXPIRE_MS = 30 * 60_000L
+    const val USE_SCROLL_DIRECTION_FOR_SKIP = false
     const val COUNT_COOLDOWN_MS = 700L
     const val TREE_SCAN_MIN_INTERVAL_MS = 100L
     const val NON_REELS_LOG_THROTTLE_MS = 2000L
@@ -703,9 +706,9 @@ object FacebookReelsDetector {
                                 state.hasFullScreenContainer = true
                             }
 
-                            // Exact match ad check ("Sponsored" or "Ad" ONLY, never substring)
+                            // Multilingual ad/sponsored check (exact or delimited label only, never substring)
                             if (!state.isAd && completelyOnScreen && leftFrac < 0.70f && topFrac >= 0.55f && bottomFrac <= 0.98f) {
-                                val exactAd = matchExactAdLabel(text, desc)
+                                val exactAd = AdLabels.matchAdLabel(text, desc)
                                 if (exactAd != null) {
                                     state.isAd = true
                                     state.adMatchedLabel = exactAd
@@ -954,21 +957,6 @@ object FacebookReelsDetector {
             return "profile screen"
         }
 
-        return null
-    }
-
-    /**
-     * Requirement 5: EXACT match only ("Sponsored" or "Ad"), never substring match.
-     */
-    private fun matchExactAdLabel(text: String, desc: String): String? {
-        val cleanText = text.trim()
-        if (cleanText.equals("Sponsored", ignoreCase = true) || cleanText.equals("Ad", ignoreCase = true)) {
-            return cleanText
-        }
-        val cleanDesc = desc.trim()
-        if (cleanDesc.equals("Sponsored", ignoreCase = true) || cleanDesc.equals("Ad", ignoreCase = true)) {
-            return cleanDesc
-        }
         return null
     }
 
@@ -1459,12 +1447,11 @@ object FacebookReelsDetector {
             lower == "comment" ||
             lower == "follow" ||
             lower == "following" ||
-            lower == "sponsored" ||
-            lower == "ad" ||
             lower == "see more" ||
             lower == "see less" ||
             lower == "original audio" ||
-            lower == "original sound"
+            lower == "original sound" ||
+            AdLabels.matchAdLabel(lower, "") != null
         ) {
             return true
         }
@@ -1516,8 +1503,6 @@ object FacebookReelsDetector {
         if (clean == "follow" ||
             clean == "following" ||
             clean == "requested" ||
-            clean == "sponsored" ||
-            clean == "ad" ||
             clean == "see more" ||
             clean == "see less" ||
             clean == "… see more" ||
@@ -1531,7 +1516,8 @@ object FacebookReelsDetector {
             clean == "share" ||
             clean == "save" ||
             clean == "send" ||
-            clean == "reels"
+            clean == "reels" ||
+            AdLabels.matchAdLabel(raw, "") != null
         ) {
             return "ignored_ui_label"
         }
