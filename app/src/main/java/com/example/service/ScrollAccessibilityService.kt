@@ -503,6 +503,8 @@ class ScrollAccessibilityService : AccessibilityService() {
     private val pendingScrollEvents = ConcurrentLinkedQueue<ScrollEventData>()
     @Volatile
     private var lastRootRefreshTimeMs: Long = 0L
+    @Volatile
+    private var lastMarkedActiveIstDayNumber: Long = -1L
     private val perfStatsTracker = PerfStatsTracker()
 
     // Screen on/off receiver: stop detection loop & reset on SCREEN_OFF; resume on SCREEN_ON if needed
@@ -583,6 +585,9 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (isSupportedSocialPackage(eventPkg)) {
             foregroundHintPkg = eventPkg
             serviceStopJob?.cancel()
+            if (isTargetSocialAppPackage(eventPkg)) {
+                markTargetAppOpenedTodayIfNeeded()
+            }
         }
 
         if (isScrollEvent) {
@@ -2220,6 +2225,33 @@ class ScrollAccessibilityService : AccessibilityService() {
                 pkg.contains("youtube", ignoreCase = true) ||
                 FacebookReelsConfig.isSupportedFacebookPackage(pkg)
 
+    private fun isTargetSocialAppPackage(pkg: String): Boolean {
+        if (pkg.isEmpty()) return false
+        val lower = pkg.lowercase(Locale.US)
+        return lower == InstagramReelsConfig.PACKAGE_NAME ||
+            lower == YouTubeShortsConfig.PACKAGE_NAME ||
+            lower == FacebookReelsConfig.PACKAGE_MAIN ||
+            lower == FacebookReelsConfig.PACKAGE_LITE
+    }
+
+    private fun markTargetAppOpenedTodayIfNeeded() {
+        val nowMs = System.currentTimeMillis()
+        val istDayNumber = (nowMs + 19_800_000L) / 86_400_000L
+        if (lastMarkedActiveIstDayNumber == istDayNumber) return
+        lastMarkedActiveIstDayNumber = istDayNumber
+
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val app = applicationContext as ScrollApplication
+                val todayIst = com.example.leaderboard.LeaderboardSyncManager.currentIstDateString(nowMs)
+                app.preferencesManager.setLastTrackingActiveDay(todayIst)
+                app.preferencesManager.setLastLeaderboardActivityMs(nowMs)
+                app.leaderboardSyncManager.onTargetAppOpenedToday(todayIst)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun platformOf(pkg: String): SocialPlatform? = when {
         pkg.contains("instagram", ignoreCase = true) -> SocialPlatform.INSTAGRAM
         pkg.contains("youtube", ignoreCase = true) -> SocialPlatform.YOUTUBE
@@ -2983,6 +3015,9 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (!isSameSupportedPlatform(_currentApp.value, frame.topPkg)) {
             updateCurrentApp(frame.topPkg)
             startMonitoringService()
+            if (isTargetSocialAppPackage(frame.topPkg)) {
+                markTargetAppOpenedTodayIfNeeded()
+            }
         }
         foregroundHintPkg = frame.topPkg
         if (_overlayYtShortsActive.value || ytShortsState == ReelsState.ACTIVE || ytPresentSinceMs != null || ytPendingCount) {
@@ -3038,6 +3073,9 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (!isSameSupportedPlatform(_currentApp.value, frame.topPkg)) {
             updateCurrentApp(frame.topPkg)
             startMonitoringService()
+            if (isTargetSocialAppPackage(frame.topPkg)) {
+                markTargetAppOpenedTodayIfNeeded()
+            }
         }
         foregroundHintPkg = frame.topPkg
         if (_overlayInstaReelsActive.value || reelsState == ReelsState.ACTIVE || reelsPresentSinceMs != null) {
@@ -3099,6 +3137,9 @@ class ScrollAccessibilityService : AccessibilityService() {
         if (!isSameSupportedPlatform(_currentApp.value, frame.topPkg)) {
             updateCurrentApp(frame.topPkg)
             startMonitoringService()
+            if (isTargetSocialAppPackage(frame.topPkg)) {
+                markTargetAppOpenedTodayIfNeeded()
+            }
         }
         foregroundHintPkg = frame.topPkg
         if (_overlayInstaReelsActive.value || reelsState == ReelsState.ACTIVE || reelsPresentSinceMs != null) {

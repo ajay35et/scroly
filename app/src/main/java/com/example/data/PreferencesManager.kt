@@ -54,6 +54,8 @@ class PreferencesManager(private val context: Context) {
         val LEADERBOARD_REJOIN_BLOCKED_UNTIL_EPOCH_SEC = longPreferencesKey("leaderboard_rejoin_blocked_until_epoch_sec")
         val DISMISSED_RESULTS_WEEK_START = stringPreferencesKey("dismissed_results_week_start")
         val LAST_SEEN_CHAMPION_WEEK = stringPreferencesKey("last_seen_champion_week")
+        val LAST_TRACKING_ACTIVE_DAY = stringPreferencesKey("last_tracking_active_day")
+        val LAST_LEADERBOARD_ACTIVITY_MS = longPreferencesKey("last_leaderboard_activity_ms")
 
         // Offline Leaderboard Cache
         val CACHE_CHAMPION_TOP5 = stringPreferencesKey("cache_champion_top5")
@@ -299,6 +301,14 @@ class PreferencesManager(private val context: Context) {
         preferences[LAST_SEEN_CHAMPION_WEEK] ?: ""
     }
 
+    val lastTrackingActiveDayFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[LAST_TRACKING_ACTIVE_DAY] ?: ""
+    }
+
+    val lastLeaderboardActivityMsFlow: Flow<Long> = context.dataStore.data.map { preferences ->
+        preferences[LAST_LEADERBOARD_ACTIVITY_MS] ?: 0L
+    }
+
     suspend fun getLeaderboardAuthSnapshot(): LeaderboardAuthSnapshot {
         val prefs = context.dataStore.data.first()
         return LeaderboardAuthSnapshot(
@@ -376,6 +386,26 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
+    suspend fun getLastTrackingActiveDay(): String {
+        return context.dataStore.data.first()[LAST_TRACKING_ACTIVE_DAY] ?: ""
+    }
+
+    suspend fun setLastTrackingActiveDay(dayIso: String) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_TRACKING_ACTIVE_DAY] = dayIso
+        }
+    }
+
+    suspend fun getLastLeaderboardActivityMs(): Long {
+        return context.dataStore.data.first()[LAST_LEADERBOARD_ACTIVITY_MS] ?: 0L
+    }
+
+    suspend fun setLastLeaderboardActivityMs(timestampMs: Long) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_LEADERBOARD_ACTIVITY_MS] = timestampMs
+        }
+    }
+
     suspend fun getCachedJson(key: Preferences.Key<String>): String? {
         return context.dataStore.data.first()[key]
     }
@@ -383,6 +413,26 @@ class PreferencesManager(private val context: Context) {
     suspend fun saveCachedJson(key: Preferences.Key<String>, json: String) {
         context.dataStore.edit { preferences ->
             preferences[key] = json
+        }
+    }
+
+    suspend fun clearLeaderboardSessionForAutoSignOut() {
+        context.dataStore.edit { preferences ->
+            preferences.remove(USER_NAME)
+            preferences[LEADERBOARD_JOINED] = false
+            preferences[LEADERBOARD_ENABLED] = true
+            preferences.remove(LAST_LEADERBOARD_ACTIVITY_MS)
+            preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
+            preferences.remove(LAST_HEARTBEAT_DAY)
+            preferences.remove(LAST_UPLOADED_TOTAL)
+            preferences.remove(LAST_UPLOADED_DATE)
+            preferences.remove(DISMISSED_RESULTS_WEEK_START)
+            preferences.remove(CACHE_CHAMPION_TOP5)
+            preferences.remove(CACHE_DOOMSCROLLER_TOP5)
+            preferences.remove(CACHE_CHAMPION_FULL50)
+            preferences.remove(CACHE_DOOMSCROLLER_FULL50)
+            preferences.remove(CACHE_HOME_HIGHLIGHTS)
+            preferences.remove(CACHE_LAST_WEEK_WINNERS)
         }
     }
 
@@ -394,6 +444,7 @@ class PreferencesManager(private val context: Context) {
             preferences.remove(LEADERBOARD_TOKEN_EXPIRES_AT)
             preferences[LEADERBOARD_JOINED] = false
             preferences[LEADERBOARD_ENABLED] = true
+            preferences.remove(LAST_LEADERBOARD_ACTIVITY_MS)
             preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
             preferences.remove(LAST_HEARTBEAT_DAY)
             preferences.remove(LAST_UPLOADED_TOTAL)

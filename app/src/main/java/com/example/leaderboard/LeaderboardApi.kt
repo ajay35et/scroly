@@ -93,6 +93,7 @@ class LeaderboardApi(
     private val getLeaderboardBodyAdapter = moshi.adapter(GetLeaderboardRpcBody::class.java)
     private val getWeekWinnersBodyAdapter = moshi.adapter(GetWeekWinnersRpcBody::class.java)
     private val deleteMyDataResponseAdapter = moshi.adapter(DeleteMyDataRpcResponse::class.java)
+    private val myProfileResponseAdapter = moshi.adapter(MyLeaderboardProfileResponse::class.java)
     private val errorAdapter = moshi.adapter(SupabaseErrorJson::class.java)
     private val leaderboardListAdapter = moshi.adapter<List<LeaderboardRow>>(
         Types.newParameterizedType(List::class.java, LeaderboardRow::class.java)
@@ -183,6 +184,24 @@ class LeaderboardApi(
                     ApiResult.Success(rows)
                 } catch (_: Exception) {
                     ApiResult.Error(ApiErrorCode.SERVER, "Unable to parse weekly winners.")
+                }
+            }
+            is ApiResult.Error -> res
+        }
+    }
+
+    suspend fun getMyLeaderboardProfile(): ApiResult<MyLeaderboardProfileResponse> {
+        return when (val res = executeRpc("get_my_leaderboard_profile", "{}")) {
+            is ApiResult.Success -> {
+                try {
+                    val parsed = if (res.data.isBlank()) null else myProfileResponseAdapter.fromJson(res.data)
+                    if (parsed != null) {
+                        ApiResult.Success(parsed)
+                    } else {
+                        ApiResult.Error(ApiErrorCode.SERVER, "Unable to parse leaderboard profile.")
+                    }
+                } catch (_: Exception) {
+                    ApiResult.Error(ApiErrorCode.SERVER, "Unable to parse leaderboard profile.")
                 }
             }
             is ApiResult.Error -> res

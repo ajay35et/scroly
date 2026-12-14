@@ -60,6 +60,12 @@ class LeaderboardSyncManager(
         private const val RATE_LIMIT_RETRY_MS = 61_000L
         private const val BASE_BACKOFF_MS = 30_000L
         private const val MAX_BACKOFF_MS = 15 * 60_000L
+
+        fun currentIstDateString(nowMs: Long = System.currentTimeMillis()): String {
+            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            sdf.timeZone = TimeZone.getTimeZone("Asia/Kolkata")
+            return sdf.format(Date(nowMs))
+        }
     }
 
     fun startObserving() {
@@ -87,6 +93,9 @@ class LeaderboardSyncManager(
 
     fun onAppOrServiceStarted() {
         scope.launch {
+            if (leaderboardRepository.checkInactivityAndAutoSignOut(recordActivityIfActive = true)) {
+                return@launch
+            }
             if (!isUploadEligible()) return@launch
             ensureDirtyIfLocalAhead()
             if (isDirty) {
@@ -114,6 +123,21 @@ class LeaderboardSyncManager(
             uploadIfNeeded(ignoreBackoff = true)
         } else {
             sendDailyHeartbeatIfNeeded()
+        }
+    }
+
+    fun onTargetAppOpenedToday(todayIst: String = currentIstDateString()) {
+        scope.launch {
+            if (!isUploadEligible()) return@launch
+            preferencesManager.setLastLeaderboardActivityMs(System.currentTimeMillis())
+            val lastHeartbeatDay = preferencesManager.lastHeartbeatDayFlow.first()
+            if (lastHeartbeatDay != todayIst) {
+                isDirty = true
+                if (firstDirtyAtMs == 0L) {
+                    firstDirtyAtMs = System.currentTimeMillis()
+                }
+                uploadIfNeeded(ignoreBackoff = false)
+            }
         }
     }
 
@@ -165,7 +189,11 @@ class LeaderboardSyncManager(
         val lastUploadedDate = preferencesManager.lastUploadedDateFlow.first()
         val lastUploadedTotal = preferencesManager.lastUploadedTotalFlow.first()
         val effectiveLastTotal = if (lastUploadedDate == todayScroll.date) lastUploadedTotal else 0
-        if (todayScroll.total > effectiveLastTotal) {
+        val todayIst = currentIstDateString()
+        val lastTrackingDay = preferencesManager.getLastTrackingActiveDay()
+        val lastHeartbeatDay = preferencesManager.lastHeartbeatDayFlow.first()
+        val hasPendingActiveZeroDay = lastTrackingDay == todayIst && lastHeartbeatDay != todayIst
+        if (todayScroll.total > effectiveLastTotal || hasPendingActiveZeroDay) {
             isDirty = true
             if (firstDirtyAtMs == 0L) {
                 firstDirtyAtMs = System.currentTimeMillis()
@@ -181,7 +209,7 @@ class LeaderboardSyncManager(
 
         uploadMutex.withLock {
             val todayScroll = scrollRepository.getTodayScrollFlow().first()
-            val trackingActive = isAccessibilityEnabled(context)
+            val trackingActive = isTodayTrackingActive(todayIst)
             val result = leaderboardRepository.submitCount(
                 total = todayScroll.total,
                 instagram = todayScroll.instagram,
@@ -189,7 +217,12 @@ class LeaderboardSyncManager(
                 facebook = todayScroll.facebook,
                 trackingActive = trackingActive
             )
-            handleSubmitResult(result = result, todayScroll = todayScroll, todayIst = todayIst)
+            handleSubmitResult(
+                result = result,
+                todayScroll = todayScroll,
+                todayIst = todayIst,
+                trackingActive = trackingActive
+            )
         }
     }
 
@@ -206,7 +239,8 @@ class LeaderboardSyncManager(
             if (!isDirty) return
             lastUploadAttemptAtMs = System.currentTimeMillis()
             val todayScroll = scrollRepository.getTodayScrollFlow().first()
-            val trackingActive = isAccessibilityEnabled(context)
+            val todayIst = currentIstDateString()
+            val trackingActive = isTodayTrackingActive(todayIst)
 
             val result = leaderboardRepository.submitCount(
                 total = todayScroll.total,
@@ -218,7 +252,8 @@ class LeaderboardSyncManager(
             handleSubmitResult(
                 result = result,
                 todayScroll = todayScroll,
-                todayIst = currentIstDateString()
+                todayIst = todayIst,
+                trackingActive = trackingActive
             )
         }
     }
@@ -226,7 +261,8 @@ class LeaderboardSyncManager(
     private suspend fun handleSubmitResult(
         result: ApiResult<SubmitCountStatus>,
         todayScroll: DailyScroll,
-        todayIst: String
+        todayIst: String,
+        trackingActive: Boolean
     ) {
         when (result) {
             is ApiResult.Success -> {
@@ -241,20 +277,34 @@ class LeaderboardSyncManager(
                         rateLimitRetryJob?.cancel()
                         rateLimitRetryJob = null
                         preferencesManager.setLastLeaderboardUploadAt(finishedAt)
-                        preferencesManager.setLastHeartbeatDay(todayIst)
+                        preferencesManager.setLastLeaderboardActivityMs(finishedAt)
+                        if (trackingActive) {
+                            preferencesManager.setLastHeartbeatDay(todayIst)
+                        }
                         preferencesManager.setLastUploadedScore(todayScroll.date, todayScroll.total)
-                        Log.i(TAG, "leaderboard upload: stored (total=${todayScroll.total})")
+                        Log.i(TAG, "leaderboard upload: stored (total=${todayScroll.total}, active=$trackingActive)")
                     }
                     is SubmitCountStatus.NotStored -> {
-                        isDirty = true
-                        if (firstDirtyAtMs == 0L) {
-                            firstDirtyAtMs = System.currentTimeMillis()
+                        if (status.reason == "not_enabled") {
+                            isDirty = false
+                            firstDirtyAtMs = 0L
+                            consecutiveFailures = 0
+                            nextRetryAllowedAtMs = 0L
+                            rateLimitRetryJob?.cancel()
+                            rateLimitRetryJob = null
+                            leaderboardRepository.checkInactivityAndAutoSignOut(recordActivityIfActive = false)
+                            Log.i(TAG, "leaderboard upload: skipped [not_enabled]")
+                        } else {
+                            isDirty = true
+                            if (firstDirtyAtMs == 0L) {
+                                firstDirtyAtMs = System.currentTimeMillis()
+                            }
+                            // Do NOT update lastLeaderboardUploadAt, lastUploadedTotal, or consecutiveFailures
+                            nextRetryAllowedAtMs = System.currentTimeMillis() + RATE_LIMIT_RETRY_MS - 500L
+                            scheduleRateLimitRetry()
+                            val suffix = if (status.reason == "rate_limited") "" else " [${status.reason}]"
+                            Log.i(TAG, "leaderboard upload: rate_limited (total=${todayScroll.total})$suffix")
                         }
-                        // Do NOT update lastLeaderboardUploadAt, lastUploadedTotal, or consecutiveFailures
-                        nextRetryAllowedAtMs = System.currentTimeMillis() + RATE_LIMIT_RETRY_MS - 500L
-                        scheduleRateLimitRetry()
-                        val suffix = if (status.reason == "rate_limited") "" else " [${status.reason}]"
-                        Log.i(TAG, "leaderboard upload: rate_limited (total=${todayScroll.total})$suffix")
                     }
                 }
             }
@@ -290,10 +340,9 @@ class LeaderboardSyncManager(
         return joined && enabled
     }
 
-    private fun currentIstDateString(): String {
-        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        sdf.timeZone = TimeZone.getTimeZone("Asia/Kolkata")
-        return sdf.format(Date())
+    private suspend fun isTodayTrackingActive(todayIst: String): Boolean {
+        return isAccessibilityEnabled(context) ||
+            preferencesManager.getLastTrackingActiveDay() == todayIst
     }
 
     private fun isAccessibilityEnabled(ctx: Context): Boolean {

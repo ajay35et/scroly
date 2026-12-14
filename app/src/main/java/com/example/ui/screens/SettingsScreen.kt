@@ -82,11 +82,8 @@ import com.example.BuildConfig
 import com.example.ScrollApplication
 import com.example.data.ScrollRepository
 import com.example.leaderboard.ApiResult
-import com.example.leaderboard.LeaderboardApi
 import com.example.leaderboard.LeaderboardRepository
-import com.example.leaderboard.WeekWinnerRow
 import com.example.ui.components.AnimatedBrain
-import com.example.ui.components.ChampionPopupDialog
 import com.example.ui.theme.DangerCrimson
 import com.example.ui.theme.GlassStrokeMedium
 import com.example.ui.theme.GlassStrokeSoft
@@ -721,11 +718,6 @@ private fun AccountPreferencesContent(
                 }
             }
 
-            // TODO: Remove temporary Champion Popup test button
-            TemporaryChampionPopupTester(
-                leaderboardApi = app.leaderboardApi
-            )
-
             // 6. Collapsible Developer Settings (Diagnostics & Debug TreeDumps)
             val chevronRotation by animateFloatAsState(
                 targetValue = if (devSettingsExpanded) 180f else 0f,
@@ -1269,52 +1261,6 @@ fun SettingsSwitchRow(
             onCheckedChange = onCheckedChange,
             enabled = enabled,
             modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier
-        )
-    }
-}
-
-// TODO: Remove temporary Champion Popup test button
-@Composable
-private fun TemporaryChampionPopupTester(
-    leaderboardApi: LeaderboardApi
-) {
-    val scope = rememberCoroutineScope()
-    var isLoadingPreview by remember { mutableStateOf(false) }
-    var previewWinner by remember { mutableStateOf<WeekWinnerRow?>(null) }
-
-    ScrolyOutlinedButton(
-        text = if (isLoadingPreview) "Fetching champion..." else "Test Champion Popup 🏆",
-        icon = Icons.Rounded.EmojiEvents,
-        accentColor = GoldPrimary,
-        onClick = {
-            if (isLoadingPreview) return@ScrolyOutlinedButton
-            isLoadingPreview = true
-            scope.launch {
-                val fetchedWinner = when (val res = leaderboardApi.getWeekWinners(weeksAgo = 1)) {
-                    is ApiResult.Success -> res.data.firstOrNull {
-                        it.board.equals("doomscroller", ignoreCase = true) && it.displayName.isNotBlank()
-                    }
-                    is ApiResult.Error -> null
-                }
-                previewWinner = fetchedWinner ?: WeekWinnerRow(
-                    board = "doomscroller",
-                    displayName = "AJAY",
-                    total = 54,
-                    isMe = true,
-                    weekStart = "2026-12-07"
-                )
-                isLoadingPreview = false
-            }
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("test_champion_popup_button")
-    )
-
-    previewWinner?.let { winner ->
-        ChampionPopupDialog(
-            winner = winner,
-            onDismiss = { previewWinner = null }
         )
     }
 }

@@ -10,8 +10,12 @@ create table if not exists public.profiles (
     display_name text null,
     name_changed_at timestamptz null,
     joined_at timestamptz not null default now(),
+    last_active_at timestamptz not null default now(),
     leaderboard_enabled boolean not null default true
 );
+
+alter table public.profiles
+    add column if not exists last_active_at timestamptz not null default now();
 
 create table if not exists public.daily_scores (
     user_id uuid not null references public.profiles (user_id) on delete cascade,
@@ -35,6 +39,25 @@ alter table public.daily_scores enable row level security;
 -- all access must go through SECURITY DEFINER RPC functions below.
 revoke all on table public.profiles from public, anon, authenticated;
 revoke all on table public.daily_scores from public, anon, authenticated;
+
+-- =====================================================================
+-- 1B. INTERNAL HELPER: 30-DAY INACTIVITY AUTO-SIGNOUT
+-- =====================================================================
+
+create or replace function public.cleanup_inactive_leaderboard_profiles()
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+    update public.profiles
+       set leaderboard_enabled = false,
+           display_name = null
+     where coalesce(last_active_at, joined_at) < now() - interval '30 days'
+       and (leaderboard_enabled = true or display_name is not null);
+end;
+$$;
 
 -- =====================================================================
 -- 2. RPC: set_display_name(p_name text)
@@ -76,22 +99,28 @@ begin
 
     if not found then
         -- First time joining: name_changed_at stays NULL so the first name does not trigger cooldown
-        insert into public.profiles (user_id, display_name, name_changed_at, joined_at, leaderboard_enabled)
-        values (v_uid, v_trimmed, null, now(), true);
+        insert into public.profiles (user_id, display_name, name_changed_at, joined_at, last_active_at, leaderboard_enabled)
+        values (v_uid, v_trimmed, null, now(), now(), true);
 
         return jsonb_build_object('ok', true, 'display_name', v_trimmed);
     end if;
 
     if v_existing_name is null then
-        -- First display name set on an existing profile: name_changed_at remains NULL
+        -- First display name set or re-join after 30-day inactivity signout
         update public.profiles
-           set display_name = v_trimmed
+           set display_name = v_trimmed,
+               leaderboard_enabled = true,
+               last_active_at = now()
          where user_id = v_uid;
 
         return jsonb_build_object('ok', true, 'display_name', v_trimmed);
     end if;
 
     if v_existing_name = v_trimmed then
+        update public.profiles
+           set last_active_at = now()
+         where user_id = v_uid;
+
         return jsonb_build_object('ok', true, 'display_name', v_trimmed);
     end if;
 
@@ -105,7 +134,8 @@ begin
 
     update public.profiles
        set display_name = v_trimmed,
-           name_changed_at = now()
+           name_changed_at = now(),
+           last_active_at = now()
      where user_id = v_uid;
 
     return jsonb_build_object('ok', true, 'display_name', v_trimmed);
@@ -159,6 +189,7 @@ declare
 
     v_uid uuid := auth.uid();
     v_enabled boolean;
+    v_display_name text;
     v_today_ist date;
     v_last_updated timestamptz;
     v_total integer;
@@ -171,12 +202,14 @@ begin
         raise exception 'UNAUTHENTICATED';
     end if;
 
-    select p.leaderboard_enabled
-      into v_enabled
+    perform public.cleanup_inactive_leaderboard_profiles();
+
+    select p.leaderboard_enabled, p.display_name
+      into v_enabled, v_display_name
       from public.profiles p
      where p.user_id = v_uid;
 
-    if not found or coalesce(v_enabled, false) = false then
+    if not found or coalesce(v_enabled, false) = false or v_display_name is null or btrim(v_display_name) = '' then
         return jsonb_build_object('ok', true, 'stored', false, 'reason', 'not_enabled');
     end if;
 
@@ -213,6 +246,10 @@ begin
            tracking_active = (public.daily_scores.tracking_active or excluded.tracking_active),
            updated_at = now();
 
+    update public.profiles
+       set last_active_at = now()
+     where user_id = v_uid;
+
     -- Opportunistic fallback cleanup if pg_cron is unavailable on free plan (~5% of writes)
     if random() < 0.05 then
         delete from public.daily_scores
@@ -244,7 +281,7 @@ as $$
 declare
     -- Easily tunable weekly eligibility constants:
     c_champ_max_required_days constant integer := 5;
-    c_champ_min_weekly_total  constant integer := 20;
+    c_champ_min_weekly_total  constant integer := 0;
     c_champ_min_days_for_total constant integer := 4;
     c_max_limit               constant integer := 50;
 
@@ -261,6 +298,8 @@ begin
     if v_uid is null then
         raise exception 'UNAUTHENTICATED';
     end if;
+
+    perform public.cleanup_inactive_leaderboard_profiles();
 
     -- Monday = 1 .. Sunday = 7 in IST
     v_days_elapsed := (v_today_ist - v_week_start_ist) + 1;
@@ -368,19 +407,143 @@ end;
 $$;
 
 -- =====================================================================
+-- 6B. RPC: get_week_winners(p_weeks_ago int default 1)
+-- =====================================================================
+
+create or replace function public.get_week_winners(p_weeks_ago integer default 1)
+returns table (
+    board text,
+    display_name text,
+    total bigint,
+    is_me boolean,
+    week_start date
+)
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    c_champ_required_days    constant integer := 5;
+    c_champ_min_weekly_total constant integer := 0;
+
+    v_uid uuid := auth.uid();
+    v_weeks_ago integer := least(4, greatest(1, coalesce(p_weeks_ago, 1)));
+    v_week_start date := date_trunc('week', (now() at time zone 'Asia/Kolkata'))::date - (7 * v_weeks_ago);
+    v_week_end date := v_week_start + 6;
+begin
+    if v_uid is null then
+        raise exception 'UNAUTHENTICATED';
+    end if;
+
+    perform public.cleanup_inactive_leaderboard_profiles();
+
+    return query
+    (
+        select
+            'doomscroller'::text as board,
+            p.display_name,
+            coalesce(sum(ds.total), 0)::bigint as total,
+            (p.user_id = v_uid) as is_me,
+            v_week_start as week_start
+        from public.profiles p
+        join public.daily_scores ds
+          on ds.user_id = p.user_id
+         and ds.day >= v_week_start
+         and ds.day <= v_week_end
+        where p.display_name is not null
+          and p.leaderboard_enabled = true
+        group by p.user_id, p.display_name, p.joined_at
+        having coalesce(sum(ds.total), 0) > 0
+        order by coalesce(sum(ds.total), 0) desc, p.joined_at asc
+        limit 1
+    )
+    union all
+    (
+        select
+            'champion'::text as board,
+            p.display_name,
+            coalesce(sum(ds.total), 0)::bigint as total,
+            (p.user_id = v_uid) as is_me,
+            v_week_start as week_start
+        from public.profiles p
+        join public.daily_scores ds
+          on ds.user_id = p.user_id
+         and ds.day >= v_week_start
+         and ds.day <= v_week_end
+        where p.display_name is not null
+          and p.leaderboard_enabled = true
+        group by p.user_id, p.display_name, p.joined_at
+        having count(*) filter (where ds.tracking_active = true) >= c_champ_required_days
+           and coalesce(sum(ds.total), 0) >= c_champ_min_weekly_total
+        order by coalesce(sum(ds.total), 0) asc, p.joined_at asc
+        limit 1
+    );
+end;
+$$;
+
+-- =====================================================================
+-- 6C. RPC: get_my_leaderboard_profile()
+-- =====================================================================
+
+create or replace function public.get_my_leaderboard_profile()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_uid uuid := auth.uid();
+    v_display_name text;
+    v_enabled boolean;
+    v_last_active_at timestamptz;
+begin
+    if v_uid is null then
+        raise exception 'UNAUTHENTICATED';
+    end if;
+
+    perform public.cleanup_inactive_leaderboard_profiles();
+
+    select p.display_name, p.leaderboard_enabled, p.last_active_at
+      into v_display_name, v_enabled, v_last_active_at
+      from public.profiles p
+     where p.user_id = v_uid;
+
+    if not found then
+        return jsonb_build_object(
+            'exists', false,
+            'display_name', null,
+            'leaderboard_enabled', false
+        );
+    end if;
+
+    return jsonb_build_object(
+        'exists', true,
+        'display_name', v_display_name,
+        'leaderboard_enabled', coalesce(v_enabled, false),
+        'last_active_at', v_last_active_at
+    );
+end;
+$$;
+
+-- =====================================================================
 -- 7. PERMISSIONS: authenticated ONLY (anonymous sign-ins get authenticated role)
 -- =====================================================================
 
+revoke all on function public.cleanup_inactive_leaderboard_profiles() from public, anon, authenticated;
 revoke all on function public.set_display_name(text) from public, anon;
 revoke all on function public.set_leaderboard_enabled(boolean) from public, anon;
 revoke all on function public.submit_today_count(integer, integer, integer, integer, boolean) from public, anon;
 revoke all on function public.get_leaderboard(text, integer) from public, anon;
+revoke all on function public.get_week_winners(integer) from public, anon;
+revoke all on function public.get_my_leaderboard_profile() from public, anon;
 revoke all on function public.delete_my_leaderboard_data() from public, anon;
 
 grant execute on function public.set_display_name(text) to authenticated;
 grant execute on function public.set_leaderboard_enabled(boolean) to authenticated;
 grant execute on function public.submit_today_count(integer, integer, integer, integer, boolean) to authenticated;
 grant execute on function public.get_leaderboard(text, integer) to authenticated;
+grant execute on function public.get_week_winners(integer) to authenticated;
+grant execute on function public.get_my_leaderboard_profile() to authenticated;
 grant execute on function public.delete_my_leaderboard_data() to authenticated;
 
 -- =====================================================================

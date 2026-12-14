@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -190,6 +191,25 @@ fun BattleLeaderboardContent(
             )
         } else if (showSpinnerIfEmpty) {
             podiumState = podiumState.copy(isLoading = true, errorMessage = null)
+        }
+
+        val signedOutForInactivity = leaderboardRepo.checkInactivityAndAutoSignOut(recordActivityIfActive = true)
+        if (signedOutForInactivity) {
+            syncManager.resetState()
+            lastWeekWinners = null
+            podiumState = LeaderboardLoadState(
+                rows = emptyList(),
+                isLoading = false,
+                isOffline = false,
+                errorMessage = null,
+                lastUpdatedMs = 0L
+            )
+            Toast.makeText(
+                context,
+                "Signed out of leaderboard after 30 days of inactivity.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
         }
 
         if (!leaderboardJoined) {

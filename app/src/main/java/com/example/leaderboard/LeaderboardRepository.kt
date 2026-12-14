@@ -22,6 +22,7 @@ class LeaderboardRepository(
     private val lastWeekWinnersAdapter = moshi.adapter(LastWeekWinners::class.java)
 
     private val cacheMutex = Mutex()
+    private val autoSignOutMutex = Mutex()
     private val top5Cache = mutableMapOf<LeaderboardBoard, LeaderboardSnapshot>()
     private val full50Cache = mutableMapOf<LeaderboardBoard, LeaderboardSnapshot>()
     private var homeHighlightsCache: HomeHighlights? = null
@@ -30,6 +31,7 @@ class LeaderboardRepository(
     companion object {
         private const val FULL_50_CACHE_MS = 60_000L
         private const val HOME_CACHE_MS = 5 * 60_000L
+        const val THIRTY_DAYS_MS = 30L * 24L * 60L * 60L * 1000L
         private val NICKNAME_REGEX = Regex("^[A-Za-z0-9 _]+$")
 
         fun validateNickname(raw: String): String? {
@@ -49,6 +51,22 @@ class LeaderboardRepository(
                 t.equals("Scroly", ignoreCase = true) ||
                 t.equals("Scroly User", ignoreCase = true) ||
                 t.equals("You", ignoreCase = true)
+        }
+
+        fun isInactiveOverThirtyDays(
+            lastActivityMs: Long,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            return lastActivityMs > 0L && (nowMs - lastActivityMs) > THIRTY_DAYS_MS
+        }
+
+        fun isServerProfileSignedOut(
+            profile: MyLeaderboardProfileResponse,
+            localLeaderboardEnabled: Boolean
+        ): Boolean {
+            if (!profile.exists) return true
+            if (profile.displayName.isNullOrBlank()) return true
+            return !profile.leaderboardEnabled && localLeaderboardEnabled
         }
     }
 
@@ -85,6 +103,7 @@ class LeaderboardRepository(
                 preferencesManager.setLeaderboardJoined(true)
                 preferencesManager.setLeaderboardEnabled(true)
                 preferencesManager.setLeaderboardRejoinBlockedUntilEpochSec(0L)
+                preferencesManager.setLastLeaderboardActivityMs(System.currentTimeMillis())
                 syncManager?.markDirtyAndUploadNow()
                 ApiResult.Success(trimmed)
             }
@@ -165,6 +184,42 @@ class LeaderboardRepository(
         }
         invalidateInMemoryCaches()
         return ApiResult.Success(Unit)
+    }
+
+    suspend fun checkInactivityAndAutoSignOut(recordActivityIfActive: Boolean = true): Boolean =
+        autoSignOutMutex.withLock {
+            val isJoined = preferencesManager.leaderboardJoinedFlow.first()
+            if (!isJoined) return@withLock false
+
+            val nowMs = System.currentTimeMillis()
+            val lastActivityMs = preferencesManager.getLastLeaderboardActivityMs()
+            if (isInactiveOverThirtyDays(lastActivityMs, nowMs)) {
+                signOutLocallyForInactivity()
+                return@withLock true
+            }
+
+            if (SupabaseConfig.isConfigured) {
+                val localEnabled = preferencesManager.leaderboardEnabledFlow.first()
+                when (val profileRes = api.getMyLeaderboardProfile()) {
+                    is ApiResult.Success -> {
+                        if (isServerProfileSignedOut(profileRes.data, localEnabled)) {
+                            signOutLocallyForInactivity()
+                            return@withLock true
+                        }
+                    }
+                    is ApiResult.Error -> Unit
+                }
+            }
+
+            if (recordActivityIfActive) {
+                preferencesManager.setLastLeaderboardActivityMs(nowMs)
+            }
+            false
+        }
+
+    private suspend fun signOutLocallyForInactivity() {
+        preferencesManager.clearLeaderboardSessionForAutoSignOut()
+        invalidateInMemoryCaches()
     }
 
     suspend fun getCachedTop5(board: LeaderboardBoard): LeaderboardSnapshot? {

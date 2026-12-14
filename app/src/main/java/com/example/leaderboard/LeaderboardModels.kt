@@ -47,6 +47,13 @@ data class LastWeekWinners(
     val fetchedAtMs: Long = 0L
 )
 
+@JsonClass(generateAdapter = true)
+data class MyLeaderboardProfileResponse(
+    val exists: Boolean = false,
+    @Json(name = "display_name") val displayName: String? = null,
+    @Json(name = "leaderboard_enabled") val leaderboardEnabled: Boolean = false
+)
+
 data class AuthSession(
     val userId: String,
     val accessToken: String,
