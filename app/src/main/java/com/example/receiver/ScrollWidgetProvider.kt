@@ -77,14 +77,6 @@ class ScrollWidgetProvider : AppWidgetProvider() {
                     200
                 }
 
-                val streak = try {
-                    withTimeoutOrNull(1000L) {
-                        repository.preferencesManager.currentStreakFlow.first()
-                    } ?: 0
-                } catch (_: Exception) {
-                    0
-                }
-
                 val isOver = todayScroll.total >= dailyGoal && dailyGoal > 0
                 val left = max(0, dailyGoal - todayScroll.total)
                 val over = max(0, todayScroll.total - dailyGoal)
@@ -97,7 +89,7 @@ class ScrollWidgetProvider : AppWidgetProvider() {
                 val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
                 val sceneBgRes = when {
                     isOver -> R.drawable.widget_bg_losing
-                    streak > 0 && todayScroll.total < dailyGoal * 0.35f -> R.drawable.widget_bg_win
+                    dailyGoal > 0 && todayScroll.total < dailyGoal * 0.35f -> R.drawable.widget_bg_win
                     hour in 6..18 -> R.drawable.widget_bg_morning
                     else -> R.drawable.widget_background
                 }
@@ -131,10 +123,7 @@ class ScrollWidgetProvider : AppWidgetProvider() {
                     val views = RemoteViews(context.packageName, layoutRes)
                     views.setInt(R.id.widget_root, "setBackgroundResource", sceneBgRes)
                     views.setImageViewResource(R.id.widget_mascot_icon, mascotRes)
-                    views.setTextViewText(
-                        R.id.widget_title,
-                        if (isMedium) "Scroly • 🔥 $streak streak" else "Scroly 🔥 $streak"
-                    )
+                    views.setTextViewText(R.id.widget_title, "Scroly")
                     views.setTextViewText(R.id.widget_total_count, "${todayScroll.total}")
                     views.setTextViewText(R.id.widget_status_line, statusLine)
                     views.setTextViewText(R.id.widget_instagram_count, "IG ${todayScroll.instagram}")

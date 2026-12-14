@@ -67,6 +67,14 @@ val SceneLosingStops = listOf(Color(0xFF5C1020), Color(0xFF8A1C2C), Color(0xFFB8
 val LeaderboardPlum = Color(0xFF3A1250)
 val LeaderboardMagenta = Color(0xFF8A2A8C)
 
+// Weekly Champion Celebration Popup Palette
+val ChampionGold = Color(0xFFFFD60A)
+val ChampionCardTop = Color(0xFF31103A)
+val ChampionCardMid = Color(0xFF210B28)
+val ChampionCardBottom = Color(0xFF150918)
+val ChampionStatBoxBg = Color(0xFF18081C)
+val ChampionConfettiPurple = Color(0xFFB366FF)
+
 // Pastel Podium Chips
 val PodiumChipGreen = Color(0xFFBCEF9E)
 val PodiumChipBlue = Color(0xFFA8D8FF)

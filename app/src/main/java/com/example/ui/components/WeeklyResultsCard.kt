@@ -25,6 +25,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +53,69 @@ import com.example.ui.theme.ScrolyTextStyles
 import com.example.ui.theme.TextPureWhite
 import com.example.ui.theme.TextSecondaryWarm
 import com.example.ui.theme.WarmCream
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
+
+internal fun weeklyPodiumPeriodLabel(
+    weekStart: String,
+    nowMs: Long = System.currentTimeMillis()
+): String {
+    val tz = TimeZone.getTimeZone("Asia/Kolkata")
+    val datePart = Regex("""^(\d{4}-\d{2}-\d{2})""").find(weekStart.trim())?.groupValues?.getOrNull(1)
+    if (datePart != null) {
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = tz
+            isLenient = false
+        }
+        val parsed = try {
+            sdf.parse(datePart)
+        } catch (_: Exception) {
+            null
+        }
+        if (parsed != null) {
+            val declStart = Calendar.getInstance(tz).apply {
+                time = parsed
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+                add(Calendar.DAY_OF_MONTH, 7) // Winner declared Monday 00:00 IST
+            }
+            val declStartMs = declStart.timeInMillis
+            val declEndMs = (declStart.clone() as Calendar).apply {
+                add(Calendar.DAY_OF_MONTH, 1) // Tuesday 00:00 IST
+            }.timeInMillis
+
+            return if (nowMs in declStartMs until declEndMs) {
+                "Weekly Podium"
+            } else {
+                "Last Week Podium"
+            }
+        }
+    }
+    val nowCal = Calendar.getInstance(tz).apply { timeInMillis = nowMs }
+    return if (nowCal.get(Calendar.DAY_OF_WEEK) == Calendar.MONDAY) {
+        "Weekly Podium"
+    } else {
+        "Last Week Podium"
+    }
+}
+
+private fun msUntilNextIstMidnight(nowMs: Long): Long {
+    val tz = TimeZone.getTimeZone("Asia/Kolkata")
+    val nextMidnight = Calendar.getInstance(tz).apply {
+        timeInMillis = nowMs
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+        add(Calendar.DAY_OF_MONTH, 1)
+    }
+    return (nextMidnight.timeInMillis - nowMs).coerceAtLeast(1_000L)
+}
 
 @Composable
 fun WeeklyResultsCard(
@@ -58,6 +126,17 @@ fun WeeklyResultsCard(
     val doom = winners.doomscroller ?: return
     val champ = winners.champion
     val pagerState = rememberPagerState(pageCount = { 2 })
+
+    var nowMs by remember(winners.weekStart) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(winners.weekStart) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(msUntilNextIstMidnight(nowMs) + 50L)
+        }
+    }
+    val podiumPeriodLabel = remember(winners.weekStart, nowMs) {
+        weeklyPodiumPeriodLabel(winners.weekStart, nowMs)
+    }
 
     Box(
         modifier = modifier
@@ -82,7 +161,7 @@ fun WeeklyResultsCard(
             ) { page ->
                 if (page == 0) {
                     WeeklyResultPage(
-                        title = "Champion 🏆 • Last week",
+                        title = "Champion 🏆 • $podiumPeriodLabel",
                         brainResId = R.drawable.brain_still_1,
                         brainDesc = "Happy brain",
                         winner = champ,
@@ -91,7 +170,7 @@ fun WeeklyResultsCard(
                     )
                 } else {
                     WeeklyResultPage(
-                        title = "Doomscroller 👑 • Last week",
+                        title = "Doomscroller 👑 • $podiumPeriodLabel",
                         brainResId = R.drawable.brain_still_5,
                         brainDesc = "Tired brain",
                         winner = doom,

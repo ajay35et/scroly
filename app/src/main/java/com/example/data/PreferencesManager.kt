@@ -53,6 +53,7 @@ class PreferencesManager(private val context: Context) {
         val LAST_UPLOADED_DATE = stringPreferencesKey("last_uploaded_date")
         val LEADERBOARD_REJOIN_BLOCKED_UNTIL_EPOCH_SEC = longPreferencesKey("leaderboard_rejoin_blocked_until_epoch_sec")
         val DISMISSED_RESULTS_WEEK_START = stringPreferencesKey("dismissed_results_week_start")
+        val LAST_SEEN_CHAMPION_WEEK = stringPreferencesKey("last_seen_champion_week")
 
         // Offline Leaderboard Cache
         val CACHE_CHAMPION_TOP5 = stringPreferencesKey("cache_champion_top5")
@@ -294,6 +295,10 @@ class PreferencesManager(private val context: Context) {
         preferences[DISMISSED_RESULTS_WEEK_START] ?: ""
     }
 
+    val lastSeenChampionWeekFlow: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[LAST_SEEN_CHAMPION_WEEK] ?: ""
+    }
+
     suspend fun getLeaderboardAuthSnapshot(): LeaderboardAuthSnapshot {
         val prefs = context.dataStore.data.first()
         return LeaderboardAuthSnapshot(
@@ -358,6 +363,16 @@ class PreferencesManager(private val context: Context) {
     suspend fun setDismissedResultsWeekStart(weekStart: String) {
         context.dataStore.edit { preferences ->
             preferences[DISMISSED_RESULTS_WEEK_START] = weekStart
+        }
+    }
+
+    suspend fun getLastSeenChampionWeek(): String {
+        return context.dataStore.data.first()[LAST_SEEN_CHAMPION_WEEK] ?: ""
+    }
+
+    suspend fun setLastSeenChampionWeek(weekStart: String) {
+        context.dataStore.edit { preferences ->
+            preferences[LAST_SEEN_CHAMPION_WEEK] = weekStart
         }
     }
 

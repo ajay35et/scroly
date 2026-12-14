@@ -105,11 +105,14 @@ import com.example.leaderboard.ApiResult
 import com.example.leaderboard.HomeHighlights
 import com.example.leaderboard.LastWeekWinners
 import com.example.leaderboard.LeaderboardRepository
+import com.example.leaderboard.WeekWinnerRow
+import com.example.ui.components.ChampionPopupDialog
 import com.example.ui.components.DashboardSkeleton
 import com.example.ui.components.MascotProgressRing
 import com.example.ui.components.ShimmerBlock
 import com.example.ui.components.UpdateDownloadIcon
 import com.example.ui.components.WeeklyResultsCard
+import com.example.ui.components.isWithinChampionPopupWindowIst
 import com.example.ui.components.rememberShimmerBrush
 import com.example.ui.components.mascotMoodFor
 import com.example.ui.theme.AmberGlow
@@ -189,6 +192,7 @@ fun DashboardScreen(
     var highlightsLoading by remember { mutableStateOf(false) }
     var highlightsOffline by remember { mutableStateOf(false) }
     var lastWeekWinners by remember { mutableStateOf<LastWeekWinners?>(null) }
+    var championPopupWinner by remember { mutableStateOf<WeekWinnerRow?>(null) }
     var nowEpochSec by remember { mutableStateOf(System.currentTimeMillis() / 1000L) }
 
     LaunchedEffect(rejoinBlockedUntilSec) {
@@ -253,6 +257,19 @@ fun DashboardScreen(
     if (isLoading) {
         DashboardSkeleton()
         return
+    }
+
+    LaunchedEffect(lastWeekWinners, isLoading, leaderboardJoined) {
+        if (!leaderboardJoined) return@LaunchedEffect
+        val champ = lastWeekWinners?.champion ?: return@LaunchedEffect
+        if (champ.displayName.isBlank() || champ.weekStart.isBlank()) return@LaunchedEffect
+
+        val savedWeek = repository.preferencesManager.getLastSeenChampionWeek()
+        if (savedWeek != champ.weekStart && isWithinChampionPopupWindowIst(champ.weekStart)) {
+            // Immediately lock this week so it never shows again on reopen/restart
+            repository.preferencesManager.setLastSeenChampionWeek(champ.weekStart)
+            championPopupWinner = champ
+        }
     }
 
     val rawRatio = if (dailyGoal > 0) todayScroll.total.toFloat() / dailyGoal.toFloat() else 0f
@@ -1032,6 +1049,19 @@ fun DashboardScreen(
                         style = MaterialTheme.typography.labelLarge,
                         color = TextWarmGrey
                     )
+                }
+            }
+        )
+    }
+
+    // Weekly Champion Celebration Popup (single-time within Monday 24h IST window)
+    championPopupWinner?.let { winner ->
+        ChampionPopupDialog(
+            winner = winner,
+            onDismiss = {
+                championPopupWinner = null
+                coroutineScope.launch {
+                    repository.preferencesManager.setLastSeenChampionWeek(winner.weekStart)
                 }
             }
         )
