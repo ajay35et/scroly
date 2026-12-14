@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.ui.components.doomscrollerCtasFor
+import com.example.ui.components.doomscrollerSubtitlesFor
 import com.example.ui.components.formatEstimatedTimeWasted
 import com.example.ui.components.isWithinChampionPopupWindowIst
 import com.example.ui.components.weeklyPodiumPeriodLabel
@@ -112,6 +114,28 @@ class ChampionPopupLogicTest {
         assertEquals(
             "Weekly Podium",
             weeklyPodiumPeriodLabel("2026-12-14", istTimeMs(2026, 12, 21, 9, 30, 0, 0))
+        )
+    }
+
+    @Test
+    fun `doomscroller roast subtitles and CTAs match isMe variants`() {
+        val selfSubs = doomscrollerSubtitlesFor("Ajay", 250, isMe = true)
+        assertEquals(4, selfSubs.size)
+        assertTrue(selfSubs.all { it.contains("250") })
+        assertTrue(selfSubs.any { it.contains("Touch some grass") })
+
+        val otherSubs = doomscrollerSubtitlesFor("Rahul", 420, isMe = false)
+        assertEquals(4, otherSubs.size)
+        assertTrue(otherSubs.all { it.contains("Rahul") && it.contains("420") })
+        assertTrue(otherSubs.any { it.contains("King of Time Waste") })
+
+        assertEquals(
+            listOf("AB PHONE RAKH DUNGA 😅", "SUDHAR JAUNGA BHAI 🙏", "I'LL TOUCH GRASS 😅"),
+            doomscrollerCtasFor(isMe = true)
+        )
+        assertEquals(
+            listOf("CHHI BHAI CHHI 😂", "PHONE CHHEENO ISKA 💀", "SHAME ON THEM 😂"),
+            doomscrollerCtasFor(isMe = false)
         )
     }
 }

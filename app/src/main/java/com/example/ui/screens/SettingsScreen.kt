@@ -82,6 +82,7 @@ import com.example.BuildConfig
 import com.example.ScrollApplication
 import com.example.data.ScrollRepository
 import com.example.leaderboard.ApiResult
+import com.example.leaderboard.LeaderboardApi
 import com.example.leaderboard.LeaderboardRepository
 import com.example.leaderboard.WeekWinnerRow
 import com.example.ui.components.AnimatedBrain
@@ -721,7 +722,9 @@ private fun AccountPreferencesContent(
             }
 
             // TODO: Remove temporary Champion Popup test button
-            TemporaryChampionPopupTestButton()
+            TemporaryChampionPopupTester(
+                leaderboardApi = app.leaderboardApi
+            )
 
             // 6. Collapsible Developer Settings (Diagnostics & Debug TreeDumps)
             val chevronRotation by animateFloatAsState(
@@ -1272,35 +1275,35 @@ fun SettingsSwitchRow(
 
 // TODO: Remove temporary Champion Popup test button
 @Composable
-private fun TemporaryChampionPopupTestButton() {
-    val context = LocalContext.current
-    val app = context.applicationContext as ScrollApplication
+private fun TemporaryChampionPopupTester(
+    leaderboardApi: LeaderboardApi
+) {
     val scope = rememberCoroutineScope()
-    var isFetching by remember { mutableStateOf(false) }
+    var isLoadingPreview by remember { mutableStateOf(false) }
     var previewWinner by remember { mutableStateOf<WeekWinnerRow?>(null) }
 
     ScrolyOutlinedButton(
-        text = if (isFetching) "Fetching champion..." else "Test Champion Popup 🏆",
+        text = if (isLoadingPreview) "Fetching champion..." else "Test Champion Popup 🏆",
         icon = Icons.Rounded.EmojiEvents,
         accentColor = GoldPrimary,
         onClick = {
-            if (isFetching) return@ScrolyOutlinedButton
-            isFetching = true
+            if (isLoadingPreview) return@ScrolyOutlinedButton
+            isLoadingPreview = true
             scope.launch {
-                val realChampion = when (val res = app.leaderboardApi.getWeekWinners(weeksAgo = 1)) {
+                val fetchedWinner = when (val res = leaderboardApi.getWeekWinners(weeksAgo = 1)) {
                     is ApiResult.Success -> res.data.firstOrNull {
-                        it.board.equals("champion", ignoreCase = true) && it.displayName.isNotBlank()
+                        it.board.equals("doomscroller", ignoreCase = true) && it.displayName.isNotBlank()
                     }
                     is ApiResult.Error -> null
                 }
-                isFetching = false
-                previewWinner = realChampion ?: WeekWinnerRow(
-                    board = "champion",
+                previewWinner = fetchedWinner ?: WeekWinnerRow(
+                    board = "doomscroller",
                     displayName = "AJAY",
                     total = 54,
                     isMe = true,
-                    weekStart = "preview"
+                    weekStart = "2026-12-07"
                 )
+                isLoadingPreview = false
             }
         },
         modifier = Modifier

@@ -29,6 +29,9 @@ interface DailyScrollDao {
     @Query("UPDATE daily_scrolls SET facebook = facebook + :count, total = total + :count WHERE date = :date")
     suspend fun incrementFacebook(date: String, count: Int = 1)
 
+    @Query("DELETE FROM daily_scrolls WHERE date < :cutoffDate")
+    suspend fun deleteOlderThan(cutoffDate: String)
+
     @Query("DELETE FROM daily_scrolls")
     suspend fun clearAll()
 }
@@ -43,6 +46,9 @@ interface ScrollTimelineDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTimelineEvent(event: ScrollTimeline)
+
+    @Query("DELETE FROM scroll_timeline WHERE timestamp < :cutoffTimestampMs")
+    suspend fun deleteOlderThan(cutoffTimestampMs: Long)
 
     @Query("DELETE FROM scroll_timeline")
     suspend fun clearAll()

@@ -10,7 +10,11 @@ data class DailyScroll(
     val youtube: Int = 0,
     val facebook: Int = 0,
     val total: Int = 0
-)
+) {
+    fun estimatedWatchSeconds(): Long = total.coerceAtLeast(0) * 12L
+
+    fun estimatedWatchMinutes(): Int = (estimatedWatchSeconds() / 60L).toInt()
+}
 
 @Entity(tableName = "scroll_timeline")
 data class ScrollTimeline(

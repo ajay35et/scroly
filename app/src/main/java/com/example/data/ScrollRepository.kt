@@ -20,7 +20,37 @@ class ScrollRepository(
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
 
+    @Volatile
+    private var lastPurgedPrevMondayDate: String? = null
+
     val todayDateStringFlow = MutableStateFlow(getTodayDateString())
+
+    companion object {
+        /**
+         * Computes the start of the previous calendar week in IST (Asia/Kolkata):
+         * current week's Monday 00:00:00.000 IST minus 7 days.
+         * Returns Pair(yyyy-MM-dd cutoffDate, epochMillis cutoffTimestamp).
+         */
+        fun computeTwoWeekCutoffIst(nowMs: Long = System.currentTimeMillis()): Pair<String, Long> {
+            val tz = TimeZone.getTimeZone("Asia/Kolkata")
+            val cal = Calendar.getInstance(tz).apply {
+                timeInMillis = nowMs
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+                while (get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) {
+                    add(Calendar.DAY_OF_MONTH, -1)
+                }
+                add(Calendar.DAY_OF_MONTH, -7)
+            }
+            val cutoffTimestampMs = cal.timeInMillis
+            val cutoffDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                timeZone = tz
+            }.format(cal.time)
+            return cutoffDateStr to cutoffTimestampMs
+        }
+    }
 
     fun updateTodayDate() {
         val newDate = getTodayDateString()
@@ -77,8 +107,25 @@ class ScrollRepository(
         val updated = dailyScrollDao.getDailyScroll(todayStr) ?: return@withContext
         checkAndUnlockAchievements(updated)
 
+        // Purge timeline data older than 2 weeks when a new IST week begins
+        purgeExpiredTimelineData(force = false)
+
         // Trigger home screen widget updates
         com.example.receiver.ScrollWidgetProvider.updateAllWidgets(context)
+    }
+
+    /**
+     * Deletes Usage Timeline & Daily Scroll records strictly older than
+     * (current Monday 00:00 IST - 7 days), preserving only the current and previous weeks.
+     */
+    suspend fun purgeExpiredTimelineData(force: Boolean = false) = withContext(Dispatchers.IO) {
+        val (cutoffDate, cutoffTimestampMs) = computeTwoWeekCutoffIst()
+        if (!force && lastPurgedPrevMondayDate == cutoffDate) {
+            return@withContext
+        }
+        dailyScrollDao.deleteOlderThan(cutoffDate)
+        scrollTimelineDao.deleteOlderThan(cutoffTimestampMs)
+        lastPurgedPrevMondayDate = cutoffDate
     }
 
     suspend fun checkWeeklyReset() = withContext(Dispatchers.IO) {
@@ -98,6 +145,7 @@ class ScrollRepository(
             }
             preferencesManager.setLastResetWeek(combinedWeekKey)
         }
+        purgeExpiredTimelineData(force = false)
     }
 
     suspend fun initializeAchievements() = withContext(Dispatchers.IO) {
@@ -223,6 +271,7 @@ class ScrollRepository(
             dailyScrollDao.insertOrUpdateDailyScroll(DailyScroll(date = todayStr))
         }
         updateTodayDate()
+        purgeExpiredTimelineData(force = true)
     }
 
     // Export and Import CSV/JSON

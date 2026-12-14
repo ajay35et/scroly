@@ -33,6 +33,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -80,11 +81,28 @@ import java.util.Calendar
 import java.util.Locale
 import kotlin.math.max
 
+internal fun formatTimelineDurationFromReels(totalReels: Int): String {
+    if (totalReels <= 0) return "0 mins"
+    val totalSeconds = totalReels.coerceAtLeast(0) * 12L
+    if (totalSeconds < 60L) return "< 1 min"
+    val totalMinutes = (totalSeconds / 60L).toInt()
+    if (totalMinutes < 60) {
+        return if (totalMinutes == 1) "1 min" else "$totalMinutes mins"
+    }
+    val hours = totalMinutes / 60
+    val mins = totalMinutes % 60
+    return if (mins == 0) "${hours}h" else "${hours}h ${mins}m"
+}
+
 @Composable
 fun AnalyticsScreen(
     repository: ScrollRepository,
     showTopHeader: Boolean = true
 ) {
+    LaunchedEffect(Unit) {
+        repository.purgeExpiredTimelineData(force = true)
+    }
+
     val allScrollsOrNull: List<DailyScroll>? by repository.allDailyScrolls.collectAsState(initial = null)
     if (allScrollsOrNull == null) {
         AnalyticsSkeleton(showTopHeader = showTopHeader)
@@ -204,10 +222,15 @@ fun AnalyticsScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
+            val totalTimelineReels = remember(allScrolls) { allScrolls.sumOf { it.total } }
+            val totalTimelineDuration = remember(totalTimelineReels) {
+                formatTimelineDurationFromReels(totalTimelineReels)
+            }
+
             ScrolySectionHeader(
                 title = "Usage timeline",
                 accentColor = GoldPrimary,
-                trailing = "${allScrolls.size} days"
+                trailing = "${allScrolls.size} days • $totalTimelineDuration"
             )
 
             UsageTimelineList(allScrolls = allScrolls)
@@ -220,6 +243,8 @@ fun AnalyticsScreen(
 @Composable
 fun WeeklyBarChart(weeklyData: List<Pair<String, DailyScroll>>) {
     val maxVal = remember(weeklyData) { max(10, weeklyData.maxOfOrNull { it.second.total } ?: 10) }
+    val weeklyTotal = remember(weeklyData) { weeklyData.sumOf { it.second.total } }
+    val weeklyDuration = remember(weeklyTotal) { formatTimelineDurationFromReels(weeklyTotal) }
     var selectedDayIndex by remember { mutableStateOf<Int?>(null) }
 
     ScrolyCard(contentPadding = PaddingValues(20.dp)) {
@@ -228,14 +253,14 @@ fun WeeklyBarChart(weeklyData: List<Pair<String, DailyScroll>>) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "7-day scroll volume",
                     style = MaterialTheme.typography.titleMedium,
                     color = TextWarmWhite
                 )
                 Text(
-                    text = "Tap any bar for breakdown",
+                    text = "Tap any bar • $weeklyDuration wasted",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextWarmGrey
                 )
@@ -335,23 +360,35 @@ fun WeeklyBarChart(weeklyData: List<Pair<String, DailyScroll>>) {
 
         selectedDayIndex?.let { index ->
             val (label, data) = weeklyData[index]
+            val dayDuration = formatTimelineDurationFromReels(data.total)
             Spacer(modifier = Modifier.height(16.dp))
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(WarmCardSubtle)
                     .border(1.dp, GlassStrokeSoft, RoundedCornerShape(16.dp))
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "$label (${data.date})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextWarmWhite
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "$label (${data.date})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextWarmWhite
+                    )
+                    Text(
+                        text = "${data.total} reels • $dayDuration",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = GoldPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("IG ${data.instagram}", style = MaterialTheme.typography.labelSmall, color = InstagramColor)
                     Text("YT ${data.youtube}", style = MaterialTheme.typography.labelSmall, color = YoutubeColor)
                     Text("FB ${data.facebook}", style = MaterialTheme.typography.labelSmall, color = FacebookColor)
@@ -365,6 +402,7 @@ fun WeeklyBarChart(weeklyData: List<Pair<String, DailyScroll>>) {
 fun MonthlyLineChart(monthlyData: List<Pair<String, DailyScroll>>) {
     val maxVal = remember(monthlyData) { max(20, monthlyData.maxOfOrNull { it.second.total } ?: 20) }
     val monthTotal = remember(monthlyData) { monthlyData.sumOf { it.second.total } }
+    val monthDuration = remember(monthTotal) { formatTimelineDurationFromReels(monthTotal) }
 
     ScrolyCard(contentPadding = PaddingValues(20.dp)) {
         Row(
@@ -372,14 +410,14 @@ fun MonthlyLineChart(monthlyData: List<Pair<String, DailyScroll>>) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "30-day scroll trend",
                     style = MaterialTheme.typography.titleMedium,
                     color = TextWarmWhite
                 )
                 Text(
-                    text = "$monthTotal reels logged this month",
+                    text = "$monthTotal reels • $monthDuration wasted",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextWarmGrey
                 )
@@ -473,8 +511,51 @@ fun UsageTimelineList(allScrolls: List<DailyScroll>) {
         return
     }
 
+    val totalReels = remember(allScrolls) { allScrolls.sumOf { it.total } }
+    val totalDuration = remember(totalReels) { formatTimelineDurationFromReels(totalReels) }
+
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        allScrolls.take(15).forEach { record ->
+        // 2-week rolling timeline summary row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(WarmCardSubtle)
+                .border(1.dp, GlassStrokeSoft, RoundedCornerShape(18.dp))
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "Last 2 weeks total",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondaryWarm
+                )
+                Text(
+                    text = "$totalReels reels watched",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPureWhite,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = "Time wasted",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextWarmGrey
+                )
+                Text(
+                    text = totalDuration,
+                    style = ScrolyTextStyles.tabularNumberMedium,
+                    color = GoldPrimary,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
+
+        allScrolls.forEach { record ->
+            val durationText = formatTimelineDurationFromReels(record.total)
             ScrolyCard(
                 cornerRadius = 20.dp,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
@@ -484,7 +565,7 @@ fun UsageTimelineList(allScrolls: List<DailyScroll>) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = record.date,
                             style = MaterialTheme.typography.titleSmall,
@@ -498,18 +579,29 @@ fun UsageTimelineList(allScrolls: List<DailyScroll>) {
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(GoldPrimary.copy(alpha = 0.16f))
-                            .border(1.dp, GoldPrimary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-                            .padding(horizontal = 14.dp, vertical = 7.dp)
-                    ) {
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Column(horizontalAlignment = Alignment.End) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(GoldPrimary.copy(alpha = 0.16f))
+                                .border(1.dp, GoldPrimary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "${record.total} reels",
+                                style = ScrolyTextStyles.tabularNumberMedium,
+                                color = GoldPrimary,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "${record.total}",
-                            style = ScrolyTextStyles.tabularNumberMedium,
-                            color = GoldPrimary,
-                            fontWeight = FontWeight.ExtraBold
+                            text = durationText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = InfoCyan,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }

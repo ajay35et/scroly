@@ -261,14 +261,14 @@ fun DashboardScreen(
 
     LaunchedEffect(lastWeekWinners, isLoading, leaderboardJoined) {
         if (!leaderboardJoined) return@LaunchedEffect
-        val champ = lastWeekWinners?.champion ?: return@LaunchedEffect
-        if (champ.displayName.isBlank() || champ.weekStart.isBlank()) return@LaunchedEffect
+        val doomWinner = lastWeekWinners?.doomscroller ?: return@LaunchedEffect
+        if (doomWinner.displayName.isBlank() || doomWinner.weekStart.isBlank()) return@LaunchedEffect
 
         val savedWeek = repository.preferencesManager.getLastSeenChampionWeek()
-        if (savedWeek != champ.weekStart && isWithinChampionPopupWindowIst(champ.weekStart)) {
+        if (savedWeek != doomWinner.weekStart && isWithinChampionPopupWindowIst(doomWinner.weekStart)) {
             // Immediately lock this week so it never shows again on reopen/restart
-            repository.preferencesManager.setLastSeenChampionWeek(champ.weekStart)
-            championPopupWinner = champ
+            repository.preferencesManager.setLastSeenChampionWeek(doomWinner.weekStart)
+            championPopupWinner = doomWinner
         }
     }
 

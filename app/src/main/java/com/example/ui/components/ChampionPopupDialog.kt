@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.media.MediaPlayer
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
@@ -38,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -52,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -87,11 +90,12 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.random.Random
 
 /**
- * Validates that current IST time (`Asia/Kolkata`) falls strictly within the 24-hour window
- * on the Monday immediately following the ended week (`weekStart` is Monday, `weekEnd` is Sunday,
- * so the popup is valid ONLY on `weekStart + 7 days` from 00:00 IST to 23:59:59.999 IST).
+- Validates that current IST time (`Asia/Kolkata`) falls strictly within the 24-hour window
+- on the Monday immediately following the ended week (`weekStart` is Monday, `weekEnd` is Sunday,
+- so the popup is valid ONLY on `weekStart + 7 days` from 00:00 IST to 23:59:59.999 IST).
  */
 internal fun isWithinChampionPopupWindowIst(
     weekStart: String,
@@ -129,8 +133,8 @@ internal fun isWithinChampionPopupWindowIst(
 }
 
 /**
- * Estimates total time wasted from weekly reels watched (~30 seconds per reel),
- * formatted cleanly as "28 Mins" or "1h 15m".
+- Estimates total time wasted from weekly reels watched (~30 seconds per reel),
+- formatted cleanly as "28 Mins" or "1h 15m".
  */
 internal fun formatEstimatedTimeWasted(totalReels: Int): String {
     if (totalReels <= 0) return "0 Mins"
@@ -143,6 +147,41 @@ internal fun formatEstimatedTimeWasted(totalReels: Int): String {
     val hours = totalMinutes / 60
     val mins = totalMinutes % 60
     return if (mins == 0) "${hours}h" else "${hours}h ${mins}m"
+}
+
+internal fun doomscrollerSubtitlesFor(displayName: String, total: Int, isMe: Boolean): List<String> {
+    val safeName = displayName.trim().ifBlank { "Doomscroller" }
+    return if (isMe) {
+        listOf(
+            "Bhai ne poora hafta angutha ghisne mein nikaal diya! $total reels?! Touch some grass 💀🌱",
+            "You scrolled $total reels and officially fried your dopamine receptors! Ab toh phone rakh de 😂📱",
+            "Thumb workout complete! $total reels dekh kar kaunsa medal mil gaya bhai? 💀🔥",
+            "Even the algorithm got tired recommending reels to you! $total scrolls is crazy 😂💀"
+        )
+    } else {
+        listOf(
+            "$safeName ne poora hafta angutha ghisne mein nikaal diya! $total reels watched 💀🌱",
+            "All hail the King of Time Waste! $safeName scrolled $total reels last week 😂📱",
+            "$safeName donated their entire week to the algorithm ($total reels)! Touch grass bro 🔥💀",
+            "Bhai koi $safeName ka phone chheeno! $total reels in one week?! 😂💀"
+        )
+    }
+}
+
+internal fun doomscrollerCtasFor(isMe: Boolean): List<String> {
+    return if (isMe) {
+        listOf(
+            "AB PHONE RAKH DUNGA 😅",
+            "SUDHAR JAUNGA BHAI 🙏",
+            "I'LL TOUCH GRASS 😅"
+        )
+    } else {
+        listOf(
+            "CHHI BHAI CHHI 😂",
+            "PHONE CHHEENO ISKA 💀",
+            "SHAME ON THEM 😂"
+        )
+    }
 }
 
 private enum class PopperSide {
@@ -185,14 +224,77 @@ fun ChampionPopupDialog(
         }
     }
 
-    val safeDisplayName = winner.displayName.trim().ifBlank { "Champion" }
-    val titleText = "CONGRATULATIONS, ${safeDisplayName.uppercase()}!"
-    val subtitleText = if (winner.isMe) {
-        "You conquered the scroll trap and topped the league this week! 👑"
-    } else {
-        "$safeDisplayName is this week's Ultimate Scroll Guardian! Can you beat them next week? 🔥"
+    val context = LocalContext.current
+    val audioHolder = remember {
+        object {
+            var player: MediaPlayer? = null
+            var disposed = false
+        }
     }
-    val ctaText = if (winner.isMe) "AWESOME! 🎉" else "CHALLENGE THEM! ⚡"
+
+    LaunchedEffect(Unit) {
+        try {
+            val soundResId = context.resources.getIdentifier(
+                "doomscroller_sound",
+                "raw",
+                context.packageName
+            )
+            if (soundResId != 0 && !audioHolder.disposed) {
+                val player = MediaPlayer.create(context, soundResId)
+                if (player != null) {
+                    if (audioHolder.disposed) {
+                        player.release()
+                    } else {
+                        player.setVolume(1.0f, 1.0f)
+                        player.isLooping = false
+                        player.setOnCompletionListener { completed ->
+                            try {
+                                completed.release()
+                            } catch (_: Exception) {
+                            }
+                            if (audioHolder.player === completed) {
+                                audioHolder.player = null
+                            }
+                        }
+                        audioHolder.player = player
+                        player.start()
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            audioHolder.disposed = true
+            try {
+                audioHolder.player?.let { player ->
+                    try {
+                        if (player.isPlaying) {
+                            player.stop()
+                        }
+                    } catch (_: Exception) {
+                    }
+                    player.release()
+                }
+            } catch (_: Exception) {
+            } finally {
+                audioHolder.player = null
+            }
+        }
+    }
+
+    val safeDisplayName = winner.displayName.trim().ifBlank { "Doomscroller" }
+    val titleText = "CONGRATULATIONS, ${safeDisplayName.uppercase()}!"
+    val subtitleText = remember(winner.weekStart, safeDisplayName, winner.total, winner.isMe) {
+        val options = doomscrollerSubtitlesFor(safeDisplayName, winner.total, winner.isMe)
+        options[Random.nextInt(options.size)]
+    }
+    val ctaText = remember(winner.weekStart, safeDisplayName, winner.isMe) {
+        val options = doomscrollerCtasFor(winner.isMe)
+        options[Random.nextInt(options.size)]
+    }
     val formattedTimeWasted = remember(winner.total) {
         formatEstimatedTimeWasted(winner.total)
     }
@@ -278,7 +380,7 @@ fun ChampionPopupDialog(
                         .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Header Badge ("WEEKLY CHAMPION")
+                    // Header Badge ("LAST WEEK DOOMSCROLLER")
                     Row(
                         modifier = Modifier
                             .clip(CircleShape)
@@ -290,12 +392,12 @@ fun ChampionPopupDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.EmojiEvents,
-                            contentDescription = "Weekly Champion Trophy",
+                            contentDescription = "Last Week Doomscroller Trophy",
                             tint = ChampionGold,
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "WEEKLY CHAMPION",
+                            text = "LAST WEEK DOOMSCROLLER",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 letterSpacing = 1.1.sp,
                                 fontWeight = FontWeight.ExtraBold
