@@ -102,6 +102,7 @@ class LeaderboardRepository(
                 preferencesManager.setUserName(trimmed)
                 preferencesManager.setLeaderboardJoined(true)
                 preferencesManager.setLeaderboardEnabled(true)
+                preferencesManager.setShowInactiveSignoutCard(false)
                 preferencesManager.setLeaderboardRejoinBlockedUntilEpochSec(0L)
                 preferencesManager.setLastLeaderboardActivityMs(System.currentTimeMillis())
                 syncManager?.markDirtyAndUploadNow()

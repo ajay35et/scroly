@@ -108,6 +108,7 @@ import com.example.leaderboard.LeaderboardRepository
 import com.example.leaderboard.WeekWinnerRow
 import com.example.ui.components.ChampionPopupDialog
 import com.example.ui.components.DashboardSkeleton
+import com.example.ui.components.InactiveSignOutCard
 import com.example.ui.components.MascotProgressRing
 import com.example.ui.components.ShimmerBlock
 import com.example.ui.components.UpdateDownloadIcon
@@ -183,6 +184,7 @@ fun DashboardScreen(
     val leaderboardJoined by repository.preferencesManager.leaderboardJoinedFlow.collectAsState(initial = false)
     val rejoinBlockedUntilSec by repository.preferencesManager.leaderboardRejoinBlockedUntilEpochSecFlow.collectAsState(initial = 0L)
     val dismissedResultsWeekStart by repository.preferencesManager.dismissedResultsWeekStartFlow.collectAsState(initial = "")
+    val showInactiveSignoutCard by repository.preferencesManager.showInactiveSignoutCardFlow.collectAsState(initial = false)
 
     var showProfileDialog by remember { mutableStateOf(false) }
     var showLockSheet by remember { mutableStateOf(false) }
@@ -351,6 +353,12 @@ fun DashboardScreen(
         else -> "Daily limit: $dailyGoal reels"
     }
 
+    var inactiveCardRevealReady by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        inactiveCardRevealReady = true
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1065,6 +1073,22 @@ fun DashboardScreen(
                 }
             }
         )
+    }
+
+    InactiveSignOutCard(
+        visible = showInactiveSignoutCard && inactiveCardRevealReady && championPopupWinner == null,
+        onDismiss = {
+            coroutineScope.launch {
+                repository.preferencesManager.setShowInactiveSignoutCard(false)
+            }
+        },
+        onRejoin = {
+            coroutineScope.launch {
+                repository.preferencesManager.setShowInactiveSignoutCard(false)
+                onOpenBattle()
+            }
+        }
+    )
     }
 }
 

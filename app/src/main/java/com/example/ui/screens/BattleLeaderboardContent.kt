@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -79,6 +78,7 @@ import com.example.leaderboard.LeaderboardRepository
 import com.example.leaderboard.LeaderboardRow
 import com.example.leaderboard.SupabaseConfig
 import com.example.ui.components.BrainMascot
+import com.example.ui.components.InactiveSignOutCard
 import com.example.ui.components.LeaderboardSheetSkeleton
 import com.example.ui.components.MascotMood
 import com.example.ui.components.PodiumShimmerPlaceholder
@@ -145,18 +145,25 @@ fun BattleLeaderboardContent(
     val userName by repository.preferencesManager.userNameFlow.collectAsState(initial = "")
     val rejoinBlockedUntilSec by repository.preferencesManager.leaderboardRejoinBlockedUntilEpochSecFlow.collectAsState(initial = 0L)
     val dismissedResultsWeekStart by repository.preferencesManager.dismissedResultsWeekStartFlow.collectAsState(initial = "")
+    val showInactiveSignoutCard by repository.preferencesManager.showInactiveSignoutCardFlow.collectAsState(initial = false)
 
     var selectedBoard by remember { mutableStateOf(LeaderboardBoard.DOOMSCROLLER) }
     var podiumState by remember { mutableStateOf(LeaderboardLoadState(isLoading = true)) }
     var isPullRefreshing by remember { mutableStateOf(false) }
     var lastWeekWinners by remember { mutableStateOf<LastWeekWinners?>(null) }
     var nowEpochSec by remember { mutableStateOf(System.currentTimeMillis() / 1000L) }
+    var inactiveCardRevealReady by remember { mutableStateOf(false) }
 
     var showFullSheet by remember { mutableStateOf(false) }
     var sheetBoard by remember { mutableStateOf(LeaderboardBoard.DOOMSCROLLER) }
     var sheetState by remember { mutableStateOf(LeaderboardLoadState()) }
 
+    val listScrollState = rememberScrollState()
     val countdownText = rememberIstWeekCountdown()
+
+    LaunchedEffect(Unit) {
+        inactiveCardRevealReady = true
+    }
 
     LaunchedEffect(rejoinBlockedUntilSec) {
         nowEpochSec = System.currentTimeMillis() / 1000L
@@ -204,11 +211,6 @@ fun BattleLeaderboardContent(
                 errorMessage = null,
                 lastUpdatedMs = 0L
             )
-            Toast.makeText(
-                context,
-                "Signed out of leaderboard after 30 days of inactivity.",
-                Toast.LENGTH_SHORT
-            ).show()
             return
         }
 
@@ -291,6 +293,7 @@ fun BattleLeaderboardContent(
 
     val pullState = rememberPullToRefreshState()
 
+    Box(modifier = Modifier.fillMaxSize()) {
     PullToRefreshBox(
         isRefreshing = isPullRefreshing,
         onRefresh = {
@@ -319,7 +322,7 @@ fun BattleLeaderboardContent(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(listScrollState)
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -442,6 +445,22 @@ fun BattleLeaderboardContent(
                 }
             )
         }
+    }
+
+    InactiveSignOutCard(
+        visible = showInactiveSignoutCard && inactiveCardRevealReady && !showFullSheet,
+        onDismiss = {
+            scope.launch {
+                repository.preferencesManager.setShowInactiveSignoutCard(false)
+            }
+        },
+        onRejoin = {
+            scope.launch {
+                repository.preferencesManager.setShowInactiveSignoutCard(false)
+                listScrollState.animateScrollTo(0)
+            }
+        }
+    )
     }
 }
 

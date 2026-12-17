@@ -56,6 +56,7 @@ class PreferencesManager(private val context: Context) {
         val LAST_SEEN_CHAMPION_WEEK = stringPreferencesKey("last_seen_champion_week")
         val LAST_TRACKING_ACTIVE_DAY = stringPreferencesKey("last_tracking_active_day")
         val LAST_LEADERBOARD_ACTIVITY_MS = longPreferencesKey("last_leaderboard_activity_ms")
+        val SHOW_INACTIVE_SIGNOUT_CARD = booleanPreferencesKey("show_inactive_signout_card")
 
         // Offline Leaderboard Cache
         val CACHE_CHAMPION_TOP5 = stringPreferencesKey("cache_champion_top5")
@@ -72,6 +73,47 @@ class PreferencesManager(private val context: Context) {
         // Long Scroll Alert & Focus Mode
         val LONG_SCROLL_ALERT_ENABLED = booleanPreferencesKey("long_scroll_alert_enabled")
         val FOCUS_MODE_ENABLED = booleanPreferencesKey("focus_mode_enabled")
+
+        internal fun applyAutoSignOutPrefs(preferences: MutablePreferences) {
+            preferences.remove(USER_NAME)
+            preferences[LEADERBOARD_JOINED] = false
+            preferences[LEADERBOARD_ENABLED] = true
+            preferences[SHOW_INACTIVE_SIGNOUT_CARD] = true
+            preferences.remove(LAST_LEADERBOARD_ACTIVITY_MS)
+            preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
+            preferences.remove(LAST_HEARTBEAT_DAY)
+            preferences.remove(LAST_UPLOADED_TOTAL)
+            preferences.remove(LAST_UPLOADED_DATE)
+            preferences.remove(DISMISSED_RESULTS_WEEK_START)
+            preferences.remove(CACHE_CHAMPION_TOP5)
+            preferences.remove(CACHE_DOOMSCROLLER_TOP5)
+            preferences.remove(CACHE_CHAMPION_FULL50)
+            preferences.remove(CACHE_DOOMSCROLLER_FULL50)
+            preferences.remove(CACHE_HOME_HIGHLIGHTS)
+            preferences.remove(CACHE_LAST_WEEK_WINNERS)
+        }
+
+        internal fun applyClearAllLeaderboardPrefs(preferences: MutablePreferences) {
+            preferences.remove(LEADERBOARD_USER_ID)
+            preferences.remove(LEADERBOARD_ACCESS_TOKEN)
+            preferences.remove(LEADERBOARD_REFRESH_TOKEN)
+            preferences.remove(LEADERBOARD_TOKEN_EXPIRES_AT)
+            preferences[LEADERBOARD_JOINED] = false
+            preferences[LEADERBOARD_ENABLED] = true
+            preferences[SHOW_INACTIVE_SIGNOUT_CARD] = false
+            preferences.remove(LAST_LEADERBOARD_ACTIVITY_MS)
+            preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
+            preferences.remove(LAST_HEARTBEAT_DAY)
+            preferences.remove(LAST_UPLOADED_TOTAL)
+            preferences.remove(LAST_UPLOADED_DATE)
+            preferences.remove(DISMISSED_RESULTS_WEEK_START)
+            preferences.remove(CACHE_CHAMPION_TOP5)
+            preferences.remove(CACHE_DOOMSCROLLER_TOP5)
+            preferences.remove(CACHE_CHAMPION_FULL50)
+            preferences.remove(CACHE_DOOMSCROLLER_FULL50)
+            preferences.remove(CACHE_HOME_HIGHLIGHTS)
+            preferences.remove(CACHE_LAST_WEEK_WINNERS)
+        }
     }
 
     val userNameFlow: Flow<String> = context.dataStore.data.map { preferences ->
@@ -309,6 +351,10 @@ class PreferencesManager(private val context: Context) {
         preferences[LAST_LEADERBOARD_ACTIVITY_MS] ?: 0L
     }
 
+    val showInactiveSignoutCardFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[SHOW_INACTIVE_SIGNOUT_CARD] ?: false
+    }
+
     suspend fun getLeaderboardAuthSnapshot(): LeaderboardAuthSnapshot {
         val prefs = context.dataStore.data.first()
         return LeaderboardAuthSnapshot(
@@ -406,6 +452,12 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
+    suspend fun setShowInactiveSignoutCard(show: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[SHOW_INACTIVE_SIGNOUT_CARD] = show
+        }
+    }
+
     suspend fun getCachedJson(key: Preferences.Key<String>): String? {
         return context.dataStore.data.first()[key]
     }
@@ -418,44 +470,13 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun clearLeaderboardSessionForAutoSignOut() {
         context.dataStore.edit { preferences ->
-            preferences.remove(USER_NAME)
-            preferences[LEADERBOARD_JOINED] = false
-            preferences[LEADERBOARD_ENABLED] = true
-            preferences.remove(LAST_LEADERBOARD_ACTIVITY_MS)
-            preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
-            preferences.remove(LAST_HEARTBEAT_DAY)
-            preferences.remove(LAST_UPLOADED_TOTAL)
-            preferences.remove(LAST_UPLOADED_DATE)
-            preferences.remove(DISMISSED_RESULTS_WEEK_START)
-            preferences.remove(CACHE_CHAMPION_TOP5)
-            preferences.remove(CACHE_DOOMSCROLLER_TOP5)
-            preferences.remove(CACHE_CHAMPION_FULL50)
-            preferences.remove(CACHE_DOOMSCROLLER_FULL50)
-            preferences.remove(CACHE_HOME_HIGHLIGHTS)
-            preferences.remove(CACHE_LAST_WEEK_WINNERS)
+            applyAutoSignOutPrefs(preferences)
         }
     }
 
     suspend fun clearAllLeaderboardData() {
         context.dataStore.edit { preferences ->
-            preferences.remove(LEADERBOARD_USER_ID)
-            preferences.remove(LEADERBOARD_ACCESS_TOKEN)
-            preferences.remove(LEADERBOARD_REFRESH_TOKEN)
-            preferences.remove(LEADERBOARD_TOKEN_EXPIRES_AT)
-            preferences[LEADERBOARD_JOINED] = false
-            preferences[LEADERBOARD_ENABLED] = true
-            preferences.remove(LAST_LEADERBOARD_ACTIVITY_MS)
-            preferences.remove(LAST_LEADERBOARD_UPLOAD_AT)
-            preferences.remove(LAST_HEARTBEAT_DAY)
-            preferences.remove(LAST_UPLOADED_TOTAL)
-            preferences.remove(LAST_UPLOADED_DATE)
-            preferences.remove(DISMISSED_RESULTS_WEEK_START)
-            preferences.remove(CACHE_CHAMPION_TOP5)
-            preferences.remove(CACHE_DOOMSCROLLER_TOP5)
-            preferences.remove(CACHE_CHAMPION_FULL50)
-            preferences.remove(CACHE_DOOMSCROLLER_FULL50)
-            preferences.remove(CACHE_HOME_HIGHLIGHTS)
-            preferences.remove(CACHE_LAST_WEEK_WINNERS)
+            applyClearAllLeaderboardPrefs(preferences)
         }
     }
 
